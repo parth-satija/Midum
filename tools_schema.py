@@ -1560,18 +1560,21 @@ tools = [
         "function": {
             "name": "say",
             "description": (
-                "Print a message to the user mid-turn, then continue acting. "
-                "Use this to narrate what you are doing WHILE doing it — e.g. say('Opening Chrome...') "
-                "then immediately call execute_terminal_command. "
-                "Works in both text and VOICE sessions — in voice mode it shows up as a chat message "
-                "alongside the spoken conversation, useful for narrating actions or showing details "
-                "(e.g. a list, a path, a long result) that are awkward to just say out loud. "
-                "Do NOT use this as a substitute for acting. Always follow a say() with a real tool call."
+                "Show the user a short progress message RIGHT NOW, then keep working. Use it often "
+                "during multi-step work: one line before a stretch of tool calls saying what you are "
+                "about to do and why, and again at milestones, surprises and failures "
+                "(e.g. say('Checking the config first, then fixing the import.')). "
+                "One or two plain first-person sentences; describe only what you are doing or have "
+                "actually found. It does no work itself and does NOT end the turn: your very NEXT step "
+                "must be the real tool call it announced (never two say() calls in a row, never say() "
+                "instead of acting). Put the final answer in your normal reply, not here. "
+                "Works in voice mode too: it shows up as a chat message alongside the spoken conversation, "
+                "useful for details (a list, a path, a long result) that are awkward to say aloud."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "message": {"type": "string", "description": "The text to show the user right now."}
+                    "message": {"type": "string", "description": "The short text to show the user right now (1-2 sentences)."}
                 },
                 "required": ["message"],
             },
@@ -2322,15 +2325,17 @@ tools = [
                 "the goal is done. This works the same way in voice mode: you do not "
                 "need to wait for the user to speak again between tool calls; you can "
                 "keep acting and narrating with say() continuously. "
-                "Use this for open-ended or long-running tasks that need many tool "
-                "calls in a row without checking back in -- e.g. 'organize this whole "
-                "folder', 'keep researching until you have 10 good sources', 'work "
-                "through this checklist step by step'. "
+                "Call this FIRST, before your first working tool call, for almost every "
+                "real task -- anything where you expect 2 or more tool calls (creating or "
+                "editing files, running commands, multi-source research, operating apps or "
+                "the browser, organizing, fixing, building, setting things up). Skip it only "
+                "for ordinary conversation, answers from knowledge, or a single simple tool "
+                "call. One loop covers the whole request; don't start a new one per sub-step. "
                 "\n\n"
                 "Call stop_action_loop(reason) the MOMENT the goal is complete, you "
                 "hit a blocker only the user can resolve, or the user asks you to "
-                "stop -- never leave the loop running once there's nothing productive "
-                "left to do."
+                "stop -- and call it BEFORE writing your final reply. Never leave the "
+                "loop running once there's nothing productive left to do."
             ),
             "parameters": {
                 "type": "object",
@@ -2350,8 +2355,9 @@ tools = [
             "name": "stop_action_loop",
             "description": (
                 "Exit continuous action-loop mode started by start_action_loop. "
-                "Call this as soon as the loop's goal is finished, blocked on "
-                "something only the user can resolve, or the user asks you to stop. "
+                "Call this as soon as the loop's goal is finished (after verifying the "
+                "result), blocked on something only the user can resolve, or the user asks "
+                "you to stop -- and call it BEFORE writing your final reply. "
                 "After this, a normal plain-text reply ends your turn again."
             ),
             "parameters": {
@@ -3236,12 +3242,14 @@ tools = [
                 "runs any Midum tool/MCP tool/Flow; `parent.postMessage(data, '*')` sends input "
                 "back to you as a new chat turn prefixed '[Chat Surface input: <id>]'; "
                 "`midum.close()` dismisses it), but it lives IN the transcript and is saved with "
-                "the chat. USE IT OFTEN -- whenever something is clearer seen or touched than "
-                "read: comparisons/tables, charts, timelines, checklists and progress trackers, "
-                "calculators/converters, option pickers and quick polls (buttons instead of asking "
-                "in prose), forms, previews, palettes, diagrams, status cards, flashcards, "
-                "mini-games. Default to one over a long wall of text or a markdown table of "
-                "numbers. WIDTH is fixed to the chat text column (design for a fluid ~300-730px "
+                "the chat. USE IT SPARINGLY -- plain text is the default, and this is the exception. "
+                "Build one only when the user asks for something visual/interactive, or the content "
+                "is genuinely much clearer seen or touched than read: a real data set to chart or "
+                "compare (roughly 8+ values), a live calculator/converter/timer, a multi-field form "
+                "or a pick among 3+ options that is easier to click than type, a layout/diagram/palette "
+                "the user must see. Do NOT use it to answer ordinary questions, explain things, give "
+                "short lists, a few figures, status updates or work summaries, or anything two or "
+                "three sentences cover. At most one per reply unless asked. WIDTH is fixed to the chat text column (design for a fluid ~300-730px "
                 "block). Height AUTO-FITS the content up to max_height (default 640px) unless you "
                 "pass `height`; in auto-fit mode do not use 100vh / height:100% on the root. The "
                 "page receives the app theme as CSS variables on a transparent body: use "

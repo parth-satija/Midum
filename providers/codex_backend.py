@@ -905,6 +905,12 @@ def codex_step(messages: list, model: str = None, tools_schema: list = None,
         raise CodexUsageLimit("Codex usage limit reached (cooling down before trying again)")
 
     model = model if model is not None else config.CODEX_MODEL
+    if not effort:
+        try:
+            import thinking_level
+            effort = thinking_level.codex_effort(model)       # Model popup -> Thinking slider
+        except Exception:
+            effort = None
     effort = effort or config.CODEX_REASONING_EFFORT
     chain = [model] + [m for m in (config.CODEX_FALLBACK_MODELS or []) if m != model]
 

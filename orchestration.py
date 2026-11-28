@@ -2,6 +2,11 @@
 import config
 import artifacts as _artifacts
 import step_prompting as _sp
+import ask_level as _ask_level
+from behavior_prompts import (
+    STALL_NUDGE, ACTION_LOOP_NUDGE_BODY, STEP_FAILED, STEP_TYPING_NOTE, STEP_SUBMIT_NOTE,
+    STEP_APP_LAUNCHED_NOTE, STEP_DEFAULT_NOTE, STEP_PLAN_HEADER,
+)
 import providers.openrouter_backend as providers_openrouter_backend
 from config import COMMANDS_FILE, MODEL_CANVAS_H, MODEL_CANVAS_W, OPENROUTER_CONSULT_MODE, SCALE_X, SCALE_Y, STARTUP_DIR, _is_legacy_toolcall_model
 from knowledge_base import add_instruction, add_path, add_pdf_source, create_domain_knowledge, create_domain_skill, format_pdf_source_page_for_prompt, format_pdf_source_part_for_prompt, list_domain_knowledge, list_domain_skills, list_pdf_source_parts, list_pdf_sources, read_domain_knowledge, read_instructions, read_paths, set_pdf_source_headings, set_pdf_source_part_levels
@@ -348,7 +353,7 @@ def start_action_loop(goal: str = "") -> str:
         "Keep calling tools -- and say() to narrate progress as you go -- "
         "without stopping to give a plain-text reply. Call stop_action_loop(reason) "
         "the moment the goal is complete, blocked on something only the user can "
-        "resolve, or the user asks you to stop."
+        "resolve, or the user asks you to stop. Call it BEFORE writing your final reply."
     )
 
 
@@ -545,7 +550,25 @@ def _extract_legacy_tool_calls(content: str):
 def _call_ollama(messages, result_q):
     """Run ollama.chat on a background thread and put the result in result_q."""
     try:
-        resp = ollama.chat(model=config.MODEL_NAME, messages=messages, tools=filter_tools_schema(get_tools_for_model("ollama", config.MODEL_NAME)))
+        _tools = filter_tools_schema(get_tools_for_model("ollama", config.MODEL_NAME))
+        _think_kw = {}
+        try:
+            import thinking_level
+            _think_kw = thinking_level.ollama_kwargs("ollama", config.MODEL_NAME)   # Thinking slider
+        except Exception:
+            pass
+        try:
+            resp = ollama.chat(model=config.MODEL_NAME, messages=messages, tools=_tools, **_think_kw)
+        except Exception:
+            # Models without thinking support reject `think`; a UI preference must
+            # never fail the turn, so retry once without it.
+            if not _think_kw:
+                raise
+            resp = ollama.chat(model=config.MODEL_NAME, messages=messages, tools=_tools)
+        try:
+            thinking_level.report("ollama", config.MODEL_NAME, thinking_level.reasoning_text_from_message(resp["message"]))
+        except Exception:
+            pass
 
         # ── Legacy fallback: only engages if native tool_calls is empty AND
         #    the active model is a known weak-tool-calling family. Modern
@@ -1010,38 +1033,20 @@ class TurnState:
         # Required next action (explicit)
         lines.append("")
         if not self.last_success:
-            lines.append(
-                "⚠ LAST ACTION FAILED. Do NOT assume the task is done. "
-                "Read the error above and retry with a corrected approach."
-            )
+            lines.append(STEP_FAILED)
         elif self.requires_typing and self.focused_field:
-            lines.append(
-                f"▶ NEXT REQUIRED ACTION: call type_text now. "
-                f"The field '{self.focused_field}' is focused and waiting for input. "
-                f"Do NOT reply with text — call type_text immediately."
-            )
+            lines.append(STEP_TYPING_NOTE.format(field=self.focused_field))
         elif self.requires_submit:
-            lines.append(
-                "▶ NEXT REQUIRED ACTION: the URL/text has been typed but not submitted. "
-                "Call type_text with special_key='Enter' to submit, OR "
-                "click_ui_element to click a submit/Go button."
-            )
+            lines.append(STEP_SUBMIT_NOTE)
         elif self.apps_launched and not self.urls_navigated and not self.fields_clicked:
-            lines.append(
-                f"▶ App was launched. If the user asked you to do something inside it "
-                f"(open a URL, click something, type something), do that now. "
-                f"Use wait(2) first if the app needs time to open."
-            )
+            lines.append(STEP_APP_LAUNCHED_NOTE)
         else:
-            lines.append(
-                "▶ If more steps remain to complete the user's request, call the next tool now. "
-                "Only reply with text when the entire task is fully done."
-            )
+            lines.append(STEP_DEFAULT_NOTE)
 
         # Remind model of the original plan if it exists
         if self.gemini_plan and len(self.steps_done) < 6:
             lines.append(
-                f"\n[ORIGINAL PLAN — follow it]\n{self.gemini_plan}"
+                f"\n{STEP_PLAN_HEADER}\n{self.gemini_plan}"
             )
 
         return "\n".join(lines)
@@ -1152,8 +1157,10 @@ def _looks_like_stalled_plan(text: str) -> bool:
         return False   # reads like a completed result
     if _STALL_PATTERNS.match(t):
         return True
-    # Numbered step list ("1. ...\n2. ...") with no completion language
-    if re.search(r'(?:^|\n)\s*[1-9]\.\s', t) and len(t) < 800:
+    # A numbered list only reads as a stalled plan when it is phrased as work still to
+    # be done; a list of instructions or findings is a perfectly legitimate answer.
+    if (re.search(r'(?:^|\n)\s*[1-9]\.\s', t) and len(t) < 800
+            and re.search(r"\b(i will|i'll|i'm going to|i am going to|next|then i)\b", t, re.IGNORECASE)):
         return True
     return False
 
@@ -1191,9 +1198,10 @@ def process_chat_turn(conversation_history, user_request: str = "", gemini_plan:
     _abort_event.clear()
     MAX_STEPS  = max_steps
     step_count = 0
+    _say_refunds = 0   # say() steps handed back to the step budget this turn (capped, see the say branch)
     state      = TurnState(user_request, gemini_plan=gemini_plan)
     stall_nudge_count  = 0
-    MAX_STALL_NUDGES   = 3
+    MAX_STALL_NUDGES   = 2
     gemini_retry_count = 0
 
     # Keep system messages always; slide a window over the rest
@@ -1289,6 +1297,15 @@ def process_chat_turn(conversation_history, user_request: str = "", gemini_plan:
                 trimmed = _artifacts.inject_into_system(trimmed, _sp_block)
         except Exception as _sp_block_err:
             print(f"⚠️ [step checklist block failed: {_sp_block_err}]")
+        try:
+            # "Ask before acting" slider. Primary, user-facing loop only: sub-agents and delegated
+            # runs have nobody to answer a dialog.
+            if say_hook is None and force_provider is None:
+                _ak_block = _ask_level.prompt_block()
+                if _ak_block:
+                    trimmed = _artifacts.inject_into_system(trimmed, _ak_block)
+        except Exception as _ak_block_err:
+            print(f"⚠️ [ask level block failed: {_ak_block_err}]")
         try:
             _td_block = discovery_prompt_block(force_provider, force_model)
             if _td_block:
@@ -1399,9 +1416,7 @@ def process_chat_turn(conversation_history, user_request: str = "", gemini_plan:
                 conversation_history.append({
                     "role": "user",
                     "content": (
-                        "[SYSTEM]: You just described what you're about to do instead of "
-                        "doing it. Do not narrate steps in plain text — call the actual "
-                        "tool for the next step RIGHT NOW. No commentary, just the tool call."
+                        STALL_NUDGE
                     )
                 })
                 continue
@@ -1425,11 +1440,7 @@ def process_chat_turn(conversation_history, user_request: str = "", gemini_plan:
                     "role": "user",
                     "content": (
                         f"[SYSTEM — ACTION LOOP ACTIVE, goal: '{_action_loop_state.get('goal', '')}']: "
-                        "You're in continuous action-loop mode -- do NOT end your turn with "
-                        "plain text. Call the next tool now to keep making progress (use say() "
-                        "first if you want to narrate what you're about to do), or call "
-                        "stop_action_loop(reason) if the goal is complete, blocked on something "
-                        "only the user can resolve, or the user asked you to stop."
+                        + ACTION_LOOP_NUDGE_BODY
                     )
                 })
                 continue
@@ -2232,6 +2243,12 @@ def process_chat_turn(conversation_history, user_request: str = "", gemini_plan:
                 _said_parts.append(msg_text)
                 turn_tool_outputs.append(f"[say]: {msg_text}")
                 tool_output = "Message displayed to user."
+                # One tool call per step means every say() costs a whole step, so frequent narration
+                # would otherwise eat the turn's step budget. Hand the step back, but only for the first
+                # few say() calls so a model that does nothing but say() still hits the ceiling.
+                if _say_refunds < 8:
+                    _say_refunds += 1
+                    step_count -= 1
 
             elif func_name == "list_native_tools":
                 tool_output = list_native_tools()

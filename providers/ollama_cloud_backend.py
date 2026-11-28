@@ -81,7 +81,26 @@ def _ollama_cloud_chat(messages: list, model: str = None, tools_schema: list = N
             kwargs = {"model": model, "messages": messages}
             if tools_schema:
                 kwargs["tools"] = tools_schema
-            resp = _ollama_cloud_client.chat(**kwargs)
+            try:
+                import thinking_level
+                kwargs.update(thinking_level.ollama_kwargs("ollama_cloud", model))   # Thinking slider
+            except Exception:
+                pass
+            try:
+                resp = _ollama_cloud_client.chat(**kwargs)
+            except Exception as _think_err:
+                # A model without thinking support rejects `think`; a UI preference
+                # must never fail the turn, so retry once without it.
+                if "think" in kwargs:
+                    kwargs.pop("think", None)
+                    resp = _ollama_cloud_client.chat(**kwargs)
+                else:
+                    raise
+            try:
+                import thinking_level
+                thinking_level.report("ollama_cloud", model, thinking_level.reasoning_text_from_message(resp["message"]))
+            except Exception:
+                pass
             return {
                 "message": {
                     "role": "assistant",

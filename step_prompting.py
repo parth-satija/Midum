@@ -511,7 +511,7 @@ def continuation_nudge():
     idx = run["steps"].index(pending[0]) + 1
     return (
         f"[SYSTEM -- STEP CHECKLIST]: Unchecked steps remain. Next is step {idx}: \"{pending[0]['text']}\". "
-        "Do it now with tool calls, then call complete_step. If you are genuinely blocked, "
+        "Continue with it, then call complete_step once the result checks out. If you are genuinely blocked, "
         "reply in one sentence saying why and do not check the step off."
     )
 

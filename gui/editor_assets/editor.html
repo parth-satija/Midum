@@ -194,6 +194,117 @@ button{font:inherit;color:inherit}
 .aidiff .del{background:rgba(248,81,73,.16)}
 .aidiff .hunk{color:var(--subtext);opacity:.8}
 
+/* ── Pill / rounded layout ────────────────────────────────────────────────────────────────
+   Same language as the main Midum window: floating rounded panes with a small gap, fully rounded pill bars,
+   circular icon buttons, 14px popups. Colours still come from the theme vars, so the Glass Surfaces block below
+   (which comes after and wins) only has to add the sheen / edge on top of these shapes. */
+:root{--gap:10px;--radius:20px;--r-md:14px;--r-sm:10px;--ease:cubic-bezier(.65,0,.35,1);--lift:0 8px 24px -16px rgba(0,0,0,.6)}
+#app{padding:var(--gap)}
+#center{background:transparent;gap:8px}
+
+/* floating panes */
+#side{border:1px solid var(--border2);border-radius:var(--radius);box-shadow:var(--lift)}
+#editor-wrap{border:1px solid var(--border2);border-radius:var(--radius);overflow:hidden;background:var(--bg);box-shadow:var(--lift)}
+#term{position:relative;border:1px solid var(--border2);border-radius:var(--radius);background:var(--bg);box-shadow:var(--lift)}
+#resizer{width:10px;margin:0;background:transparent}
+#resizer::after{content:"";position:absolute;left:50%;top:50%;width:4px;height:44px;border-radius:2px;transform:translate(-50%,-50%);background:transparent;transition:background .15s}
+#resizer:hover,#resizer.drag{background:transparent}
+#resizer:hover::after,#resizer.drag::after{background:var(--accent)}
+
+/* round icon buttons (like .icon-btn in the main window) */
+.ib{width:26px;height:26px;border-radius:50%;transition:background .15s var(--ease),color .15s var(--ease)}
+.ib:hover{background:var(--border2)}
+.side-title .ib,#tabs-actions .ib,#term-hdr .ib{background:var(--surface2)}
+.side-title .ib:hover,#tabs-actions .ib:hover,#term-hdr .ib:hover{background:var(--border2)}
+
+/* explorer */
+.side-title{height:40px;padding:0 8px 0 16px;gap:4px;font-size:10.5px;letter-spacing:.1em}
+.sec.art{border-top:0;margin-top:6px}
+.sec-hdr{height:28px;margin:0 8px;padding:0 4px 0 8px;border-radius:14px;background:var(--surface);border:1px solid var(--border2);font-size:10.5px;letter-spacing:.06em;transition:background-color .15s var(--ease)}
+.sec-hdr:hover{background:var(--surface2)}
+.sec-hdr .cnt{padding:1px 8px;border-radius:999px}
+.sec-hdr .acts{gap:2px;align-items:center}
+.sec-hdr .acts .ib{width:22px;height:22px;background:transparent}
+.sec-hdr .acts .ib:hover{background:var(--border2)}
+.sec-body{padding:6px 0 8px}
+.row{height:26px;margin:0 8px;padding-right:10px;border-radius:13px;transition:background-color .15s var(--ease),color .15s var(--ease)}
+.row.sel{background:var(--surface2)}
+.row.act,.row.sel.act{background:var(--accent-faint);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 38%,transparent)}
+.row .r-badge{padding:0 8px;margin-left:auto;border-radius:999px;background:var(--surface2);line-height:16px}
+.row input{height:20px;border-radius:10px;padding:0 9px}
+.fi{min-width:19px;height:16px;border-radius:5px}
+.empty-note{padding:10px 18px}
+
+/* buttons */
+.btn{height:28px;padding:0 14px;border-radius:999px;display:inline-flex;align-items:center;justify-content:center;gap:6px;transition:background-color .15s var(--ease),border-color .15s var(--ease),filter .12s}
+.btn.primary{background-image:linear-gradient(180deg,var(--accent) 0%,var(--accent-dim) 100%);border-color:var(--accent);box-shadow:0 1px 0 rgba(255,255,255,.22) inset,0 4px 14px -6px var(--accent-dim)}
+.btn.primary:hover{filter:brightness(1.1)}
+
+/* tab strip = one pill bar, every tab a pill */
+#tabs-wrap{height:40px;padding:4px;gap:4px;align-items:center;border:1px solid var(--border2);border-radius:20px;background:var(--surface)}
+#tabs{gap:4px;align-items:center;height:30px}
+#tabs-actions{padding:0 0 0 4px;gap:4px;align-items:center}
+.tab{height:30px;min-width:84px;padding:0 6px 0 12px;gap:7px;border:0;border-radius:15px;transition:background-color .18s var(--ease),color .18s var(--ease)}
+.tab:hover{background:var(--surface2)}
+.tab.active{background:var(--accent-faint);color:var(--text);font-weight:600;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 55%,transparent)}
+.tab.dragover{box-shadow:inset 0 0 0 2px var(--accent)}
+.t-badge{padding:0 6px;border-radius:999px}
+.t-close{border-radius:50%}
+#btn-ide{height:30px;margin:0 2px;border-radius:999px}
+#tabs-actions #btn-run{background:color-mix(in srgb,var(--green) 16%,transparent)}
+#tabs-actions #btn-run:disabled{background:var(--surface2)}
+#crumbs{height:20px;padding:0 14px;border:0}
+#crumbs:empty{display:none}
+#banner{border:0;border-radius:var(--r-md);padding:6px 8px 6px 14px}
+#banner .btn{height:24px;padding:0 12px}
+
+/* terminal */
+#term-rz{position:absolute;left:0;right:0;top:-8px;height:8px;margin:0;z-index:3;background:transparent}
+#term-rz::after{content:"";position:absolute;left:50%;top:3px;width:44px;height:3px;border-radius:2px;transform:translateX(-50%);background:var(--accent);opacity:0;transition:opacity .15s}
+#term-rz:hover,#term-rz.drag{background:transparent}
+#term-rz:hover::after,#term-rz.drag::after{opacity:1}
+#term-hdr{height:38px;padding:0 10px;border-radius:var(--radius) var(--radius) 0 0;border-bottom:1px solid var(--border2)}
+#term-tabs{gap:4px}
+.tt{height:24px;padding:0 12px;border:0;border-radius:999px;transition:background-color .15s var(--ease),color .15s var(--ease)}
+.tt:hover{background:var(--surface2)}
+.tt.on{background:var(--accent-faint);color:var(--text);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 45%,transparent)}
+#term-hdr .tb{height:24px;padding:0 12px;border-radius:999px;background:var(--surface2)}
+#term-hdr label{padding:0 6px}
+#term-body{padding:8px 16px 10px;border-radius:0 0 var(--radius) var(--radius)}
+
+/* status bar = pill, each clickable item a small pill */
+#status{height:30px;padding:0 6px;gap:2px;border:1px solid var(--border2);border-radius:15px;background:var(--panel)}
+#status .it{height:22px;padding:0 10px;border-radius:11px;transition:background-color .15s var(--ease),color .15s var(--ease)}
+#status .it.btn2.on{background:color-mix(in srgb,var(--accent) 13%,transparent)}
+#status .it.btn2.warn{background:color-mix(in srgb,var(--yellow) 14%,transparent)}
+#status .it.btn2.err{background:color-mix(in srgb,var(--red) 14%,transparent)}
+#st-left{overflow:hidden;text-overflow:ellipsis;max-width:40vw}
+
+/* popups */
+#menu{min-width:210px;padding:6px;border-radius:var(--r-md);box-shadow:0 12px 32px rgba(0,0,0,.4)}
+#menu .mi{padding:6px 12px;border-radius:var(--r-sm)}
+#menu .sepl{margin:5px 2px}
+#modal{padding:20px 22px;border-radius:22px}
+#modal h2{margin-bottom:8px;font-size:15px}
+#modal input{height:34px;padding:0 14px;border-radius:17px}
+#quick{border-radius:22px}
+#quick input{padding:13px 20px}
+#quick-list{padding:6px}
+#quick-list .qi{padding:6px 12px;border-radius:12px}
+#quick-list .none{padding:12px}
+.toast{display:flex;align-items:center;gap:10px;padding:8px 16px 8px 14px;border:1px solid var(--border2);border-radius:18px}
+.toast::before{content:"";flex:0 0 8px;width:8px;height:8px;border-radius:50%;background:var(--accent)}
+.toast.err{border-left-color:var(--border2)}
+.toast.err::before{background:var(--red)}
+.aidiff{border-radius:var(--r-md)}
+#welcome kbd{padding:2px 8px;border-radius:7px}
+#welcome .recent a{padding:3px 10px;border-radius:999px}
+#welcome .recent a:hover{background:var(--surface2);text-decoration:none}
+
+/* Monaco's own popups get the same corners */
+.monaco-editor .suggest-widget,.monaco-editor .parameter-hints-widget,.monaco-editor .monaco-hover,.monaco-hover{border-radius:12px;overflow:hidden}
+.monaco-editor .find-widget{border-radius:0 0 14px 14px}
+
 /* ── Glass Surfaces ───────────────────────────────────────────────────────────────────────
    applyThemeVars() (JS) sets html.glass-on and swaps --bg/--panel/--surface/--surface2 for translucent versions
    (--bg fully clear; the opaque originals live on as --bg-raw, --panel-raw, ...), so every surface above that
@@ -213,25 +324,42 @@ button{font:inherit;color:inherit}
   --glass-pop:color-mix(in srgb, var(--panel-raw, var(--panel)) calc(var(--glass-pct) + 20%), transparent);
 }
 html.glass-no-sheen{--glass-sheen:transparent;--glass-sheen-soft:transparent;}
-html.glass-on #side,html.glass-on #tabs-wrap,html.glass-on #status,html.glass-on #term-hdr{
+/* every floating pane / pill bar is a glass card: tint + sheen + edge + soft glow */
+html.glass-on #side,html.glass-on #tabs-wrap,html.glass-on #status,html.glass-on #editor-wrap,html.glass-on #term{
+  background-color:var(--glass-fill);
   background-image:linear-gradient(150deg, var(--glass-sheen) 0%, var(--glass-sheen-soft) 30%, transparent 55%);
   border-color:var(--glass-edge-dim);
+  box-shadow:inset 0 1px 0 var(--glass-edge-dim), var(--glass-glow);
 }
-html.glass-on #term{border-top-color:var(--glass-edge-dim);}
-html.glass-on .sec.art{border-top-color:var(--glass-edge-dim);}
-html.glass-on .tab.active{background-color:var(--glass-fill-strong);box-shadow:inset 0 2px 0 var(--accent), inset 0 1px 0 var(--glass-edge);}
+/* the terminal header sits inside the terminal card, so it adds only a divider */
+html.glass-on #term-hdr{background-color:transparent;background-image:none;border-bottom-color:var(--glass-edge-dim);}
+/* pills and chips inside the cards */
+html.glass-on .sec-hdr{
+  background-color:var(--glass-fill);
+  background-image:linear-gradient(150deg, var(--glass-sheen) 0%, var(--glass-sheen-soft) 30%, transparent 55%);
+  border-color:var(--glass-edge-dim);box-shadow:inset 0 1px 0 var(--glass-edge-dim);
+}
+html.glass-on .side-title .ib,html.glass-on #tabs-actions .ib,html.glass-on #term-hdr .ib,html.glass-on #term-hdr .tb{
+  background-color:var(--glass-fill);box-shadow:inset 0 0 0 1px var(--glass-edge-dim);
+}
+html.glass-on .side-title .ib:hover,html.glass-on #tabs-actions .ib:hover,html.glass-on #term-hdr .ib:hover,html.glass-on #term-hdr .tb:hover,
+html.glass-on .tab:not(.active):hover,html.glass-on .row.sel,html.glass-on #status .it.btn2:hover,html.glass-on .tt:not(.on):hover{
+  background-color:var(--glass-fill-strong);
+}
+html.glass-on #tabs-actions #btn-run:not(:disabled){background-color:color-mix(in srgb, var(--green) 22%, transparent);}
+html.glass-on .tab.active{background-color:color-mix(in srgb, var(--accent) 22%, transparent);box-shadow:inset 0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent), inset 0 1px 0 var(--glass-edge);}
+html.glass-on .row.act{background-color:color-mix(in srgb, var(--accent) 16%, transparent);}
 html.glass-on .btn,html.glass-on .row input,html.glass-on #modal input,html.glass-on .aidiff{
   background-color:var(--glass-fill);border-color:var(--glass-edge-dim);
 }
 html.glass-on .row input{border-color:var(--accent);}
-html.glass-on .overlay-panel,html.glass-on #fatal{background-color:var(--glass-fill);}
+html.glass-on .overlay-panel,html.glass-on #fatal{background-color:transparent;}   /* they sit inside #editor-wrap, which already carries the glass fill */
 html.glass-on #menu,html.glass-on #modal,html.glass-on #quick,html.glass-on .toast{
   background-color:var(--glass-pop);
   background-image:linear-gradient(150deg, var(--glass-sheen) 0%, var(--glass-sheen-soft) 30%, transparent 55%);
   border-color:var(--glass-edge);
   box-shadow:inset 0 1px 0 var(--glass-edge), 0 10px 30px rgba(0,0,0,.4);
 }
-html.glass-on .toast{border-left-color:var(--accent);}
 html.glass-on #quick input{background-color:transparent;border-bottom-color:var(--glass-edge-dim);}
 </style>
 </head>
@@ -606,7 +734,8 @@ function createEditor(){
     fontFamily: '"JetBrains Mono","Cascadia Code","Fira Code",Consolas,monospace', fontSize: S.fontSize, fontLigatures: true,
     minimap: {enabled: S.minimap}, wordWrap: S.wordWrap ? "on" : "off", bracketPairColorization: {enabled: true},
     guides: {bracketPairs: true, indentation: true}, smoothScrolling: true, cursorSmoothCaretAnimation: "on",
-    renderWhitespace: "selection", scrollBeyondLastLine: false, padding: {top: 8}, mouseWheelZoom: true,
+    renderWhitespace: "selection", scrollBeyondLastLine: false, padding: {top: 12, bottom: 12}, mouseWheelZoom: true,
+    roundedSelection: true, overviewRulerBorder: false, scrollbar: {verticalScrollbarSize: 10, horizontalScrollbarSize: 10, useShadows: false},
     stickyScroll: {enabled: true}, tabSize: 4, insertSpaces: true, detectIndentation: true, renderLineHighlight: "all",
     fixedOverflowWidgets: true, glyphMargin: true, inlineSuggest: {enabled: S.inlineAI, mode: 'subwordSmart', showToolbar: 'never'}
   });
@@ -1346,7 +1475,7 @@ $("#btn-toggle-side").onclick = toggleSide;
 (function(){
   var rz = $("#resizer"), drag = false;
   rz.addEventListener("mousedown", function(e){ drag = true; rz.classList.add("drag"); e.preventDefault(); });
-  window.addEventListener("mousemove", function(e){ if (!drag) return; S.sideWidth = Math.max(160, Math.min(e.clientX, Math.floor(innerWidth * 0.7))); $("#side").style.width = S.sideWidth + "px"; });
+  window.addEventListener("mousemove", function(e){ if (!drag) return; S.sideWidth = Math.max(160, Math.min(e.clientX - 15, Math.floor(innerWidth * 0.7))); $("#side").style.width = S.sideWidth + "px"; });
   window.addEventListener("mouseup", function(){ if (drag){ drag = false; rz.classList.remove("drag"); persist(); } });
 })();
 
@@ -1521,7 +1650,7 @@ async function termBoot(){
   rz.addEventListener("mousedown", function(e){ drag = true; rz.classList.add("drag"); e.preventDefault(); });
   window.addEventListener("mousemove", function(e){
     if (!drag) return;
-    S.termHeight = Math.max(90, Math.min(innerHeight - 22 - e.clientY, Math.floor(innerHeight * 0.8)));
+    S.termHeight = Math.max(90, Math.min(innerHeight - 48 - e.clientY, Math.floor(innerHeight * 0.8)));
     $("#term").style.height = S.termHeight + "px"; if (ED) ED.layout();
   });
   window.addEventListener("mouseup", function(){ if (drag){ drag = false; rz.classList.remove("drag"); persist(); } });

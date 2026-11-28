@@ -23,6 +23,7 @@ _CSS = r"""
   background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:12px;
   box-shadow:0 8px 24px rgba(0,0,0,.35);display:none;z-index:21;font-size:12px;color:var(--text);}
 #steps-panel.open{display:block;}
+#steps-panel.flip{bottom:auto;top:calc(100% + 8px);}
 .sp-head{display:flex;align-items:center;gap:8px;margin-bottom:8px;}
 .sp-title{display:flex;align-items:center;gap:7px;font-size:13px;font-weight:700;}
 .sp-title .ic{width:16px;height:16px;color:var(--accent);}
@@ -467,10 +468,13 @@ _JS = r"""
     _flashT = setTimeout(function(){ delete h.dataset.flash; renderHint(); }, 3200);
   }
 
+  function fit(){ try { if (panel && typeof mzFitPopover === "function") mzFitPopover(panel); } catch(e){} }
+  window.addEventListener("resize", fit);
   function open(){
     if (!panel) return;
-    _open = true; panel.classList.add("open"); btn.classList.add("open");
+    _open = true; panel.classList.add("open"); btn.classList.add("open"); fit();
     refresh().then(function(){
+      fit();
       if (!S.steps.length && !busy()) $("sp-add-input").focus();
     }).catch(function(){});
   }

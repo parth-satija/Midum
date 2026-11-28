@@ -4,6 +4,7 @@ from config import GEMINI_API_BASE, RESPONSE_MEMORY, SECRETS_FILE
 from system_prompt import get_system_prompt
 import json
 import os
+import re
 import requests
 import time
 
@@ -29,16 +30,22 @@ import time
 _GEMINI_API_AVAILABLE = False
 _GEMINI_API_KEY        = None
 
-# Fallback key chain -- GEMINI_API_KEY, GEMINI_API_KEY_2, _3, _4, _5
-# (whichever are actually filled in), tried in order. _GEMINI_API_KEY_INDEX
-# tracks which one is currently active so repeated calls keep using the
-# last-good key instead of restarting from the front every time.
+# Key chain -- GEMINI_API_KEY, GEMINI_API_KEY_2, _3, _4, ... (any number, whichever are actually
+# filled in), in slot order. _GEMINI_API_KEY_INDEX tracks which one the shared chain is currently
+# on so repeated calls keep using the last-good key instead of restarting from the front.
+#
+# QUOTA / TPM HANDLING: when a key answers 429 it is put on a COOLDOWN (see _mark_key_cooldown)
+# for as long as Google says (per-minute limits such as TPM/RPM reset within a minute; a daily
+# quota is rechecked every few minutes). Every call picks a key that is NOT cooling down; when
+# every key is cooling the call WAITS for the first one to recover and carries on, instead of
+# failing -- so a turn never ends just because tokens-per-minute ran out, and rotation naturally
+# returns to a key once its limit has reset.
 _GEMINI_API_KEYS       = []
 _GEMINI_API_KEY_INDEX  = 0
 
 def _load_gemini_api():
-    """Load GEMINI_API_KEY (+ up to 4 numbered fallbacks, 5 keys total) from
-    the shared secrets file (official API path)."""
+    """Load GEMINI_API_KEY plus every GEMINI_API_KEY_<n> fallback (no upper limit on how many)
+    from the shared secrets file (official API path)."""
     global _GEMINI_API_AVAILABLE, _GEMINI_API_KEY, _GEMINI_API_KEYS, _GEMINI_API_KEY_INDEX
     try:
         secrets_path = os.path.abspath(SECRETS_FILE)
@@ -46,16 +53,23 @@ def _load_gemini_api():
             return False, f"Secrets file not found: {secrets_path}"
         with open(secrets_path, "r", encoding="utf-8") as f:
             secrets = json.load(f)
-        keys = []
-        for field in ("GEMINI_API_KEY", "GEMINI_API_KEY_2", "GEMINI_API_KEY_3", "GEMINI_API_KEY_4", "GEMINI_API_KEY_5"):
-            k = secrets.get(field, "").strip()
-            if k:
-                keys.append(k)
+        keys = config.collect_gemini_api_keys(secrets)
+        with _KEY_USERS_LOCK:
+            _GEMINI_API_KEYS = keys
+            _GEMINI_API_KEY_INDEX = 0
+            _GEMINI_API_KEY = keys[0] if keys else None
+            _KEY_USERS.clear()
+            # Forget cooldowns of keys that were removed; keep the ones still in the list so
+            # adding a key mid-session doesn't make an exhausted key look fresh again.
+            for _k in [k for k in _KEY_COOLDOWN if k not in keys]:
+                _KEY_COOLDOWN.pop(_k, None)
+            # Saving keys in Settings gives rejected keys a fresh chance (the user may have fixed them).
+            for _k, (_until, _why) in list(_KEY_COOLDOWN.items()):
+                if "rejected" in _why:
+                    _KEY_COOLDOWN.pop(_k, None)
         if not keys:
+            _GEMINI_API_AVAILABLE = False
             return False, "GEMINI_API_KEY is empty in secrets file."
-        _GEMINI_API_KEYS      = keys
-        _GEMINI_API_KEY_INDEX = 0
-        _GEMINI_API_KEY       = keys[0]
         _GEMINI_API_AVAILABLE = True
         return True, "OK"
     except Exception as e:
@@ -63,19 +77,12 @@ def _load_gemini_api():
 
 
 def _advance_gemini_api_key() -> bool:
-    """Switch to the next fallback key in the chain when the current one
-    is exhausted (429 / RESOURCE_EXHAUSTED). Returns True if there was a
-    next key to switch to, False if we've run out of keys."""
-    global _GEMINI_API_KEY, _GEMINI_API_KEY_INDEX
-    _pinned_ctx = _turn_ctx_with_pinned_key()
-    if _pinned_ctx is not None:
-        return _advance_pinned_key(_pinned_ctx)
-    if _GEMINI_API_KEY_INDEX + 1 >= len(_GEMINI_API_KEYS):
-        return False
-    _GEMINI_API_KEY_INDEX += 1
-    _GEMINI_API_KEY = _GEMINI_API_KEYS[_GEMINI_API_KEY_INDEX]
-    print(f"   [Gemini API] Key exhausted — switching to fallback key #{_GEMINI_API_KEY_INDEX + 1}/{len(_GEMINI_API_KEYS)}")
-    return True
+    """Compatibility wrapper: rest the calling turn's current key (default per-minute cooldown)
+    and report whether another key is usable RIGHT NOW. New code should use _mark_key_from_429()
+    + _select_key() directly, which also know how long a key really has to rest."""
+    _idx, _key = _active_key()
+    _mark_key_cooldown(_key, _RATE_LIMIT_DEFAULT_COOLDOWN_S, "was reported exhausted")
+    return _select_key()[2] <= 0
 
 
 # ── Per-turn key pinning (concurrent conversation tabs) ──────────────────────
@@ -85,7 +92,119 @@ def _advance_gemini_api_key() -> bool:
 # THAT turn to another key (preferring the least-used one it hasn't tried yet) and never touches the
 # shared chain pointer other turns/threads use. Turns with no pinned key behave exactly as before.
 _KEY_USERS = {}                       # key index -> number of running turns pinned to it
-_KEY_USERS_LOCK = __import__("threading").Lock()
+_KEY_USERS_LOCK = __import__("threading").RLock()   # re-entrant: cooldown helpers are called while it is held
+
+# ── Per-key cooldowns (quota / TPM exhaustion) ───────────────────────────────────────────────────
+_KEY_COOLDOWN = {}                    # key string -> (usable-again epoch seconds, reason)
+_RATE_LIMIT_DEFAULT_COOLDOWN_S = 62.0     # 429 with no retry hint: per-minute windows (TPM/RPM) reset within a minute
+_RATE_LIMIT_MAX_COOLDOWN_S     = 120.0    # clamp on a server-suggested per-minute delay
+_DAILY_COOLDOWN_S              = 600.0    # per-day quota can't recover soon: recheck every 10 minutes
+_REJECTED_KEY_COOLDOWN_S       = 300.0    # invalid / revoked key: skip it for 5 minutes (re-saving keys in Settings clears this)
+_ALL_KEYS_MAX_SINGLE_WAIT_S    = 180.0    # every key cooling: wait for the first to recover if that is within this
+_ALL_KEYS_MAX_TOTAL_WAIT_S     = 600.0    # ...and give up on ONE call after this much total waiting (caller retries)
+
+
+def _cooldown_left(key, now=None) -> float:
+    """Seconds until `key` may be used again (0 when it is usable now)."""
+    if not key:
+        return 0.0
+    now = time.time() if now is None else now
+    with _KEY_USERS_LOCK:
+        ent = _KEY_COOLDOWN.get(key)
+        if not ent:
+            return 0.0
+        left = ent[0] - now
+        if left <= 0:
+            _KEY_COOLDOWN.pop(key, None)
+            return 0.0
+        return left
+
+
+def _key_number(key) -> str:
+    try:
+        return f"#{_GEMINI_API_KEYS.index(key) + 1}"
+    except ValueError:
+        return "#?"
+
+
+def _mark_key_cooldown(key, seconds, reason):
+    """Rest `key` for `seconds` (never shortens a longer cooldown it already has)."""
+    if not key:
+        return
+    now = time.time()
+    until = now + max(0.0, seconds)
+    with _KEY_USERS_LOCK:
+        prev = _KEY_COOLDOWN.get(key)
+        if prev and prev[0] > until:
+            until = prev[0]
+        _KEY_COOLDOWN[key] = (until, reason)
+        total = len(_GEMINI_API_KEYS)
+        usable = sum(1 for k in _GEMINI_API_KEYS if _cooldown_left(k, now) <= 0)
+    print(f"   [Gemini API] Key {_key_number(key)} {reason} — resting it for {seconds:.0f}s "
+          f"({usable}/{total} key(s) usable now)")
+
+
+def _parse_rate_limit(container, headers=None):
+    """Read Google's 429 body -> (retry_delay_seconds or None, is_daily_quota).
+    Per-day quotas ('...PerDay...' quotaId) are flagged because Google still quotes a short
+    retryDelay for them even though they won't actually recover for hours."""
+    delay, daily = None, False
+    try:
+        if isinstance(container, list) and container:
+            container = container[0]
+        err = container.get("error", {}) if isinstance(container, dict) else {}
+        for d in err.get("details") or []:
+            if not isinstance(d, dict):
+                continue
+            t = str(d.get("@type", ""))
+            if t.endswith("RetryInfo"):
+                m = re.match(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*s", str(d.get("retryDelay", "")))   # "34s" / "34.5s"
+                if m:
+                    delay = float(m.group(1))
+            elif t.endswith("QuotaFailure"):
+                for v in d.get("violations") or []:
+                    if not isinstance(v, dict):
+                        continue
+                    qid = (str(v.get("quotaId", "")) + " " + str(v.get("quotaMetric", ""))).lower()
+                    if "perday" in qid or "per_day" in qid:
+                        daily = True
+        if delay is None:
+            m = re.search(r"retry in ([0-9]+(?:\.[0-9]+)?)\s*s", str(err.get("message", "")), re.I)
+            if m:
+                delay = float(m.group(1))
+    except Exception:
+        pass
+    if delay is None and headers:
+        try:
+            ra = headers.get("Retry-After")
+            if ra:
+                delay = float(ra)
+        except Exception:
+            pass
+    return delay, daily
+
+
+def _mark_key_from_429(key, resp):
+    """Put the key that just answered 429 on a cooldown sized from Google's own hint."""
+    try:
+        container = resp.json()
+    except Exception:
+        container = {}
+    delay, daily = _parse_rate_limit(container, getattr(resp, "headers", None))
+    if daily:
+        _mark_key_cooldown(key, _DAILY_COOLDOWN_S, "hit its daily quota")
+    else:
+        base = _RATE_LIMIT_DEFAULT_COOLDOWN_S if delay is None else delay + 1.0
+        _mark_key_cooldown(key, min(max(base, 5.0), _RATE_LIMIT_MAX_COOLDOWN_S),
+                           "hit its per-minute limit (TPM/RPM)")
+
+
+def _is_bad_key_response(status, body_text) -> bool:
+    """True when Google rejected the KEY itself (invalid / revoked / no access), so the right move
+    is another key, not a retry on this one."""
+    if status in (401, 403):
+        return True
+    return status == 400 and "API_KEY_INVALID" in (body_text or "")
 
 
 def _turn_ctx_with_pinned_key():
@@ -107,7 +226,9 @@ def acquire_turn_key(ctx):
         if n < 2:
             ctx.gemini_key_index = None
             return None
-        idx = min(range(n), key=lambda i: (_KEY_USERS.get(i, 0), 0 if i == _GEMINI_API_KEY_INDEX else 1, i))
+        now = time.time()
+        usable = [i for i in range(n) if _cooldown_left(_GEMINI_API_KEYS[i], now) <= 0] or list(range(n))
+        idx = min(usable, key=lambda i: (_KEY_USERS.get(i, 0), 0 if i == _GEMINI_API_KEY_INDEX else 1, i))
         _KEY_USERS[idx] = _KEY_USERS.get(idx, 0) + 1
         ctx.gemini_key_index = idx
         ctx.gemini_keys_tried = set()
@@ -123,27 +244,50 @@ def release_turn_key(ctx):
         ctx.gemini_keys_tried = set()
 
 
-def _advance_pinned_key(ctx) -> bool:
+def _select_key():
+    """Choose the key the calling turn should use right now -> (index, key, wait_seconds).
+
+    * The turn's current key (its pinned one, else the shared chain's) is used while it is not resting.
+    * If it is resting, switch to a usable key: for a pinned turn the least-used one (so concurrent
+      tabs stay spread out), for the shared chain the next one in round-robin order.
+    * If EVERY key is resting, wait_seconds is how long until the first one recovers (the caller
+      waits and asks again) -- the call is never failed just because all keys ran out of TPM.
+    A key that has recovered is picked up again automatically, so rotation always comes back."""
+    global _GEMINI_API_KEY, _GEMINI_API_KEY_INDEX
     with _KEY_USERS_LOCK:
-        cur = ctx.gemini_key_index
-        ctx.gemini_keys_tried.add(cur)
-        candidates = [i for i in range(len(_GEMINI_API_KEYS)) if i not in ctx.gemini_keys_tried]
-        if not candidates:
-            return False
-        nxt = min(candidates, key=lambda i: (_KEY_USERS.get(i, 0), i))
-        _KEY_USERS[cur] = max(0, _KEY_USERS.get(cur, 1) - 1)
-        _KEY_USERS[nxt] = _KEY_USERS.get(nxt, 0) + 1
-        ctx.gemini_key_index = nxt
-    print(f"   [Gemini API] Key #{cur + 1} exhausted for this tab — switching it to key #{nxt + 1}/{len(_GEMINI_API_KEYS)}")
-    return True
+        keys = _GEMINI_API_KEYS
+        n = len(keys)
+        if n == 0:
+            return 0, None, 0.0
+        ctx = _turn_ctx_with_pinned_key()
+        cur = ctx.gemini_key_index if ctx is not None else _GEMINI_API_KEY_INDEX
+        if not (0 <= cur < n):
+            cur = 0
+        now = time.time()
+        if _cooldown_left(keys[cur], now) <= 0:
+            return cur, keys[cur], 0.0
+        usable = [i for i in range(n) if _cooldown_left(keys[i], now) <= 0]
+        if not usable:
+            soonest = min(_cooldown_left(k, now) for k in keys)
+            return cur, keys[cur], max(soonest, 0.05)
+        if ctx is not None:
+            nxt = min(usable, key=lambda i: (_KEY_USERS.get(i, 0), (i - cur) % n))
+            _KEY_USERS[cur] = max(0, _KEY_USERS.get(cur, 1) - 1)
+            _KEY_USERS[nxt] = _KEY_USERS.get(nxt, 0) + 1
+            ctx.gemini_key_index = nxt
+        else:
+            nxt = min(usable, key=lambda i: (i - cur) % n)
+            _GEMINI_API_KEY_INDEX = nxt
+            _GEMINI_API_KEY = keys[nxt]
+    print(f"   [Gemini API] Switching key #{cur + 1} -> #{nxt + 1} of {n} (the first one is resting)")
+    return nxt, keys[nxt], 0.0
 
 
 def _active_key():
-    """(index, key) for the calling turn: its pinned key if it has one, else the shared chain's."""
-    c = _turn_ctx_with_pinned_key()
-    if c is not None:
-        return c.gemini_key_index, _GEMINI_API_KEYS[c.gemini_key_index]
-    return _GEMINI_API_KEY_INDEX, _GEMINI_API_KEY
+    """(index, key) for the calling turn: a key that is not resting (pinned one first, else the
+    shared chain's). Falls back to the current key when every key is resting."""
+    idx, key, _wait = _select_key()
+    return idx, key
 
 
 _gemini_api_load_ok, _gemini_api_load_msg = _load_gemini_api()
@@ -271,6 +415,67 @@ def _sanitize_messages_for_gemini_api(messages: list) -> list:
     return sanitized
 
 
+def _split_thought_tags(content: str):
+    """Google's OpenAI-compat endpoint puts thought summaries inline in `content` as
+    <thought>...</thought> when include_thoughts is requested. Returns (thought_text, clean_content)
+    so the summary can go to the thinking pill while the stored reply stays free of it."""
+    parts = re.findall(r"<thought>(.*?)</thought>", content, flags=re.S)
+    clean = re.sub(r"<thought>.*?</thought>", "", content, flags=re.S)
+    if "<thought>" in clean:                     # unterminated (output cut off mid-thought)
+        head, _, tail = clean.partition("<thought>")
+        parts.append(tail)
+        clean = head
+    return "\n\n".join(p.strip() for p in parts if p.strip()), clean.strip()
+
+
+def _notify_key_wait(kind, payload=None):
+    """Show/hide the GUI's "This isn't an error -- retrying in Ns" pill while every key is resting.
+    Only for a real user turn (a bound TurnContext); delegated sub-agents wait silently."""
+    try:
+        from state import current_ctx
+        if current_ctx() is None:
+            return
+        import orchestration
+        hook = getattr(orchestration, "_gemini_retry_hook", None)
+        if hook:
+            hook(kind, payload or {})
+    except Exception:
+        pass
+
+
+def _wait_for_any_key(wait_s, waited_total, last_err):
+    """Every key is resting (quota / TPM). Wait -- abortably -- for the first one to recover and
+    return the new running total of time waited during this call. Raises only when the wait is
+    hopeless for one call (e.g. every key hit its DAILY quota), so the caller can surface it."""
+    n = len(_GEMINI_API_KEYS)
+    if wait_s > _ALL_KEYS_MAX_SINGLE_WAIT_S or waited_total + wait_s > _ALL_KEYS_MAX_TOTAL_WAIT_S:
+        raise RuntimeError(
+            f"All {n} Gemini API key(s) are out of quota right now (the soonest one recovers in "
+            f"~{max(1, round(wait_s / 60))} min). Last error: {last_err or 'rate limit'}")
+    wait_s += 0.5
+    print(f"   [Gemini API] All {n} key(s) are resting -- waiting {wait_s:.0f}s for the first one to recover...")
+    _notify_key_wait("start", {
+        "seconds": int(wait_s + 0.999), "attempt": 1, "max_attempts": 1,
+        "reason": ("Every Gemini API key hit its rate limit" if n > 1 else "The Gemini API key hit its rate limit"),
+    })
+    try:
+        from state import _abort_event
+    except Exception:
+        _abort_event = None
+    deadline = time.time() + wait_s
+    try:
+        while True:
+            left = deadline - time.time()
+            if left <= 0:
+                break
+            if _abort_event is not None and _abort_event.is_set():
+                raise RuntimeError("Aborted while waiting for a Gemini API key to recover.")
+            time.sleep(min(0.2, left))
+    finally:
+        _notify_key_wait("end")
+    return waited_total + wait_s
+
+
 def _gemini_api_chat(messages: list, model: str = None, tools_schema: list = None,
                       timeout: int = 60, _retries: int = 2) -> dict:
     """
@@ -280,9 +485,11 @@ def _gemini_api_chat(messages: list, model: str = None, tools_schema: list = Non
         {"message": {"role": "assistant", "content": str, "tool_calls": [...] }}
     so process_chat_turn can treat every provider identically.
 
-    Retries on 429 (rate limit) and 502/503 (upstream overloaded), mirroring
-    _openrouter_chat exactly. Raises RuntimeError with the actual error
-    message from Gemini's response body on failure.
+    Retries 502/503/504 (upstream overloaded) mirroring _openrouter_chat. A 429 (quota / TPM) is
+    handled by KEY ROTATION instead: the key that hit it rests for as long as Google says, the call
+    moves to a key that still has headroom, and if every key is resting it waits for the first one
+    to recover and carries on -- the turn does not end because tokens-per-minute ran out. Raises
+    RuntimeError with the actual error message from Gemini's response body on failure.
     """
     if not _GEMINI_API_AVAILABLE or not _GEMINI_API_KEY:
         raise RuntimeError(
@@ -300,17 +507,30 @@ def _gemini_api_chat(messages: list, model: str = None, tools_schema: list = Non
     }
     if tools_schema:
         payload["tools"] = tools_schema
-
-    headers = {
-        "Authorization": f"Bearer {_active_key()[1]}",
-        "Content-Type":  "application/json",
-    }
+    try:
+        import thinking_level
+        thinking_level.apply_gemini_api(payload, model)   # Model popup -> Thinking slider
+    except Exception:
+        pass
+    # Ask Google for the thought SUMMARY so it can be shown in the thinking pills (it comes back
+    # inline as <thought>...</thought>; see _split_thought_tags). Skipped when thinking is off.
+    _thoughts_on = False
+    if payload.get("reasoning_effort") != "none":
+        payload["extra_body"] = {"google": {"thinking_config": {"include_thoughts": True}}}
+        _thoughts_on = True
 
     last_err = None
     attempt = 0
-    while attempt <= _retries:
+    waited_total = 0.0      # seconds spent waiting for a key to recover during this one call
+    n_429 = 0               # 429s seen during this one call (bounds a request that can never fit)
+    while True:
+        # Pick a key that is not resting; if EVERY key is resting, wait for the first to recover.
+        _kidx, _key, _wait_s = _select_key()
+        if _wait_s > 0:
+            waited_total = _wait_for_any_key(_wait_s, waited_total, last_err)
+            continue
+        headers = {"Authorization": f"Bearer {_key}", "Content-Type": "application/json"}
         try:
-            headers["Authorization"] = f"Bearer {_active_key()[1]}"
             resp = requests.post(
                 f"{GEMINI_API_BASE}/chat/completions",
                 headers=headers, json=payload, timeout=timeout
@@ -330,15 +550,39 @@ def _gemini_api_chat(messages: list, model: str = None, tools_schema: list = Non
                 err_obj = err_container.get("error", {}) if isinstance(err_container, dict) else {}
                 err_msg = err_obj.get("message") or resp.text[:300] or f"HTTP {resp.status_code}"
 
-                # 429 = this key's quota is exhausted. Prefer switching to the
-                # next fallback key in the chain (instant) over just sleeping
-                # and retrying the same dead key — only fall through to the
-                # sleep/retry if there's no fresh key left to try.
-                if resp.status_code == 429 and _advance_gemini_api_key():
-                    last_err = err_msg
-                    continue   # retry immediately on the new key, same attempt budget
+                # A UI nicety must never fail the turn: if this model/endpoint rejects the thought-
+                # summary request, drop it and re-send the same request without it.
+                if (_thoughts_on and resp.status_code == 400
+                        and not _is_bad_key_response(resp.status_code, resp.text)
+                        and any(s in err_msg.lower() for s in ("thought", "thinking", "extra_body", "google", "unknown name", "reasoning"))):
+                    payload.pop("extra_body", None)
+                    _thoughts_on = False
+                    print(f"   [Gemini API] Thought summaries not accepted here ({err_msg[:80]}) -- retrying without them")
+                    continue
 
-                retryable = resp.status_code in (429, 502, 503, 504)
+                # 429 = this key hit a quota (per-minute TPM/RPM, or its daily cap). Rest it for as
+                # long as Google says and go straight round the loop: _select_key() then hands out
+                # another key that still has headroom, or -- when every key is resting -- waits for
+                # the first one to recover. The call is not failed just because tokens ran out.
+                if resp.status_code == 429:
+                    _mark_key_from_429(_key, resp)
+                    last_err = err_msg
+                    n_429 += 1
+                    if n_429 > max(8, 4 * len(_GEMINI_API_KEYS)):
+                        raise RuntimeError(
+                            f"Gemini API error (429): {err_msg} (still rate-limited after cycling through "
+                            f"{len(_GEMINI_API_KEYS)} key(s) repeatedly -- this request may be larger than "
+                            f"the per-minute token limit)")
+                    continue
+
+                # The key itself was rejected (invalid / revoked): rest it and use another one --
+                # a single bad key in a long list must not kill the turn.
+                if _is_bad_key_response(resp.status_code, resp.text):
+                    _mark_key_cooldown(_key, _REJECTED_KEY_COOLDOWN_S, f"was rejected (HTTP {resp.status_code})")
+                    last_err = f"Gemini API error ({resp.status_code}): {err_msg}"
+                    continue
+
+                retryable = resp.status_code in (502, 503, 504)
                 if retryable and attempt < _retries:
                     wait_s = 1.5 * (attempt + 1)
                     print(f"   [Gemini API] {resp.status_code} ({err_msg[:80]}) — "
@@ -353,9 +597,6 @@ def _gemini_api_chat(messages: list, model: str = None, tools_schema: list = Non
             if isinstance(data, dict) and data.get("error"):
                 raise RuntimeError(f"Gemini API error: {data['error'].get('message', data['error'])}")
 
-            _c_ok = _turn_ctx_with_pinned_key()
-            if _c_ok is not None:
-                _c_ok.gemini_keys_tried = set()   # a successful call: this turn may rotate again on a later 429
             break   # success
 
         except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
@@ -366,13 +607,22 @@ def _gemini_api_chat(messages: list, model: str = None, tools_schema: list = Non
                 time.sleep(wait_s)
                 continue
             raise RuntimeError(f"Gemini API connection failed after {_retries + 1} attempts: {last_err}")
-    else:
-        raise RuntimeError(f"Gemini API failed after {_retries + 1} attempts: {last_err}")
 
     choice  = (data.get("choices") or [{}])[0]
     msg     = choice.get("message", {}) or {}
     content = msg.get("content") or ""
     raw_tool_calls = msg.get("tool_calls") or []
+    thought_text = ""
+    if isinstance(content, str) and "<thought>" in content:
+        thought_text, content = _split_thought_tags(content)
+    try:
+        import thinking_level
+        # Thought summary (stripped from content above, so it is never stored or re-sent) + token count.
+        thinking_level.report("gemini_api", model,
+                              thought_text or thinking_level.reasoning_text_from_message(msg),
+                              thinking_level.reasoning_tokens_from_usage(data.get("usage")))
+    except Exception:
+        pass
 
     normalised_calls = []
     for tc in raw_tool_calls:
@@ -459,8 +709,10 @@ def gemini_files_upload(path: str, mime_type: str, display_name: str = None, tim
             json={"file": {"display_name": (display_name or os.path.basename(path))[:128]}},
             timeout=60,
         )
-        if start.status_code == 429 and _advance_gemini_api_key():
-            continue
+        if start.status_code == 429:
+            _mark_key_from_429(key, start)
+            if _select_key()[2] <= 0:
+                continue   # another key has headroom: start the upload again on it
         if start.status_code != 200:
             raise _files_error(start)
         upload_url = start.headers.get("x-goog-upload-url")
@@ -518,7 +770,8 @@ def gemini_generate_with_files(prompt: str, files: list = None, inline: list = N
     if system:
         body["systemInstruction"] = {"parts": [{"text": system}]}
     last = None
-    for attempt in range(3):
+    attempt = 0
+    while attempt < 3:
         _, key = _gemini_key_at(key_index)
         resp = requests.post(f"{_gemini_native_root()}/models/{model_id}:generateContent",
                              headers={"x-goog-api-key": key, "Content-Type": "application/json"},
@@ -534,10 +787,14 @@ def gemini_generate_with_files(prompt: str, files: list = None, inline: list = N
                 raise GeminiFilesError(f"Gemini returned an empty answer (finishReason={cands[0].get('finishReason')}).")
             return out.strip()
         last = _files_error(resp)
-        if resp.status_code == 429 and key_index is None and _advance_gemini_api_key():
-            continue
+        if resp.status_code == 429:
+            _mark_key_from_429(key, resp)
+            # Free to move to another key unless this call is pinned to the key that holds the files.
+            if key_index is None and _select_key()[2] <= 0:
+                continue
         if resp.status_code in (429, 500, 503) and attempt < 2:
             time.sleep(2 * (attempt + 1))
+            attempt += 1
             continue
         break
     raise last or GeminiFilesError("Gemini request failed.")

@@ -407,9 +407,23 @@ def _litellm_chat(messages: list, model: str = None, tools_schema: list = None,
     if tools_schema:
         kwargs["tools"] = tools_schema
     kwargs.update(_credential_kwargs(model))
+    try:
+        import thinking_level
+        kwargs.update(thinking_level.litellm_kwargs(model))   # Model popup -> Thinking slider
+    except Exception:
+        pass
 
     try:
-        resp = ll.completion(**kwargs)
+        try:
+            resp = ll.completion(**kwargs)
+        except Exception as _re:
+            # A model that rejects reasoning_effort must not fail the turn over a
+            # UI preference: retry once without it.
+            if "reasoning_effort" in kwargs:
+                kwargs.pop("reasoning_effort", None)
+                resp = ll.completion(**kwargs)
+            else:
+                raise
     except Exception as e:
         # LiteLLM errors carry a readable message; add a hint for the two most
         # common first-run mistakes.
@@ -425,6 +439,12 @@ def _litellm_chat(messages: list, model: str = None, tools_schema: list = None,
     choice = (_get(resp, "choices") or [None])[0]
     msg = _get(choice, "message")
     content = _get(msg, "content") or ""
+    try:
+        import thinking_level
+        thinking_level.report("litellm", model, thinking_level.reasoning_text_from_message(msg),
+                              thinking_level.reasoning_tokens_from_usage(_get(resp, "usage")))
+    except Exception:
+        pass
     if not isinstance(content, str):
         # Some providers return a list of content parts.
         try:

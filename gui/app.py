@@ -136,6 +136,8 @@ import config
 import main as midum
 import permissions
 import tool_discovery as _tool_discovery
+import thinking_level as _thinking_level
+import ask_level as _ask_level
 import artifacts
 import midumdocs
 from gui.editor_backend import EditorMixin
@@ -1009,6 +1011,7 @@ class Api(EditorMixin, StepsMixin):
         midum.set_tool_call_hook(self._handle_tool_call)
         midum.set_tool_start_hook(self._handle_tool_start)
         midum.set_gemini_retry_hook(self._handle_gemini_retry)
+        _thinking_level.set_listener(self._handle_thinking)   # draws the model's thinking in the chat
 
         # Wires the persistent WSL2 shell (shell_session.py) to the Shell
         # tab -- every command run there, whether issued by the model via
@@ -1125,6 +1128,26 @@ class Api(EditorMixin, StepsMixin):
         retried from exactly where it stopped. kind == "start" shows the red "Retrying in Ns"
         pill (payload: seconds, attempt, max_attempts, reason); kind == "end" removes it."""
         self._push_event("gemini_retry" if kind == "start" else "gemini_retry_end", payload or {})
+
+    def _handle_thinking(self, info: dict):
+        """Called by thinking_level.report() on the model-call thread (which carries the turn's
+        tab context) when a model returned reasoning. Persists a self-contained "thinking" record
+        in the replayable display log (so it survives tab switches / reopening the chat) and pushes
+        the live event. Only shown when the Model popup's "Show thinking in chat" is on."""
+        try:
+            rec = {
+                "text": str(info.get("text") or "")[:40000],
+                "tokens": info.get("tokens"),
+                "approx": bool(info.get("approx")),
+                "provider": info.get("provider") or "",
+                "model": info.get("model") or "",
+                "level": info.get("level") or "auto",
+            }
+            with self._persist_lock:
+                self._display_log.append(("thinking", json.dumps(rec, default=str)))
+            self._push_event("thinking", rec)
+        except Exception as e:
+            print(f"⚠️ [Thinking] could not show reasoning: {e}")
 
     def _handle_tool_start(self, name: str, args: dict, agent_name: str = None):
         """Called by orchestration.py right BEFORE a tool executes, with the
@@ -1957,14 +1980,17 @@ class Api(EditorMixin, StepsMixin):
         if not r.get("ok"):
             return r
         saved = set(r.get("saved", []))
-        # Any GEMINI_API_KEY_2..5 change reloads the same Gemini API chain.
-        if saved & {"GEMINI_API_KEY_2", "GEMINI_API_KEY_3", "GEMINI_API_KEY_4", "GEMINI_API_KEY_5"}:
+        # Any extra Gemini key (GEMINI_API_KEY_2, _3, ... -- no fixed count) reloads the same chain.
+        gem_extra = {k for k in saved if (config.gemini_key_slot(k) or 0) >= 2}
+        if gem_extra:
             saved.add("GEMINI_API_KEY")
         applied, needs_restart = [], []
         for key in sorted(saved):
             spec = self._KEY_RELOADERS.get(key)
             if not spec:
-                if key != "GEMINI_API_KEY":
+                if key in gem_extra:
+                    applied.append(key)       # picked up by the GEMINI_API_KEY chain reload below
+                elif key != "GEMINI_API_KEY":
                     needs_restart.append(key)
                 continue
             mod_name, loader, avail_flag, key_var = spec
@@ -1995,7 +2021,7 @@ class Api(EditorMixin, StepsMixin):
         `value` is whatever is typed in the box (tested before saving); when
         empty, the saved key is tested. Returns {ok, message}; never echoes the key."""
         import urllib.request, urllib.error
-        if key not in config._SECRET_KEY_NAMES:
+        if not config.is_secret_key_name(key):
             return {"ok": False, "message": f"Unknown key: {key}"}
         typed = value.strip() if isinstance(value, str) else ""
         val = typed or config.get_secret_value(key)
@@ -7037,6 +7063,37 @@ class Api(EditorMixin, StepsMixin):
         self._push_event("log", {"text": f"🧰 [{msg}]\n"})
         return self.get_tool_discovery(label, model)
 
+    # ── Thinking level (per-model slider in the Model popup) ──────────────────────────
+    # State lives in thinking_level.py (storage/thinking_level.json); providers read
+    # it live on every call, so a change applies to the very next step.
+    def get_thinking_level(self, label=None, model=None):
+        p, m = self._td_target(label, model)
+        return {"level": _thinking_level.get_level(p, m),
+                "applies": _thinking_level.applies(p),
+                "show": _thinking_level.get_show_in_chat(),
+                "provider": p, "model": m or "(auto)"}
+
+    def set_thinking_show(self, on):
+        """Model popup -> 'Show thinking in chat' checkbox (global, not per model)."""
+        return {"show": _thinking_level.set_show_in_chat(bool(on))}
+
+    def set_thinking_level(self, level, label=None, model=None):
+        p, m = self._td_target(label, model)
+        msg = _thinking_level.set_level(p, m, level)
+        self._push_event("log", {"text": f"🧠 [{msg}]\n"})
+        return self.get_thinking_level(label, model)
+
+    # ── Ask level (global slider in the Model popup) ──────────────────────────────────────
+    # State lives in ask_level.py (storage/ask_level.json); orchestration injects the matching
+    # instructions on every model step, so a change applies to the very next step.
+    def get_ask_level(self):
+        return {"level": _ask_level.get_level()}
+
+    def set_ask_level(self, level):
+        msg = _ask_level.set_level(level)
+        self._push_event("log", {"text": f"❓ [{msg}]\n"})
+        return self.get_ask_level()
+
     def get_discovery_default_tools(self):
         return {"tools": _tool_discovery.get_default_tools()}
 
@@ -7368,7 +7425,7 @@ input[type="checkbox"]:focus-visible{
    trigger genuine OS snapping on its own, only the OS can. The
    -webkit-app-region hints below are a courtesy for non-Windows
    (frameless+easy_drag) fallback and cost nothing on Windows. */
-:root{ --titlebar-h:36px; }
+:root{ --titlebar-h:36px; --topbar-h:clamp(84px,15%,132px); }  /* top bar: 15% of the window, but never taller than 132px (vertical / tall monitors) or shorter than 84px (small / high-scale screens) */
 #app-titlebar{
   flex:0 0 var(--titlebar-h);height:var(--titlebar-h);width:100%;
   display:flex;align-items:stretch;justify-content:space-between;
@@ -7417,11 +7474,11 @@ input[type="checkbox"]:focus-visible{
   background:transparent;
 }
 #conv-tab-controls{
-  display:inline-flex;align-items:center;gap:6px;
+  display:inline-flex;align-items:center;gap:6px;min-width:0;max-width:100%;
   -webkit-app-region:no-drag;
 }
 #conv-tabbar{
-  height:34px;border-radius:17px;background:var(--surface);border:1px solid var(--border2);
+  min-width:0;height:34px;border-radius:17px;background:var(--surface);border:1px solid var(--border2);
   display:flex;align-items:center;padding:4px;gap:2px;position:relative;
   -webkit-app-region:no-drag;
 }
@@ -7492,7 +7549,7 @@ input[type="checkbox"]:focus-visible{
 .titlebar-btn svg,.titlebar-btn i{position:relative;z-index:1;width:14px;height:14px;pointer-events:none;}
 
 /* ── Top bar : 100% wide, 15% tall, rounded pill bar ── */
-#topbar-wrap{position:absolute;left:0;top:0;width:100%;height:15%;}
+#topbar-wrap{position:absolute;left:0;top:0;width:100%;height:var(--topbar-h);}
 #topbar{
   position:absolute;inset:var(--gap);border-radius:var(--radius);
   background:var(--panel);border:1px solid var(--border2);
@@ -7530,7 +7587,7 @@ input[type="checkbox"]:focus-visible{
 #status-label{font-size:12px;font-weight:700;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
 
 /* Centered pill tab bar — 80% width of top bar, fully rounded bar + tabs */
-#tabbar-wrap{width:80%;max-width:80%;flex:0 0 80%;display:flex;justify-content:center;}
+#tabbar-wrap{flex:1 1 0;min-width:0;max-width:80%;margin:0 12px;display:flex;justify-content:center;}
 #tabbar{
   width:100%;height:40px;border-radius:20px;background:var(--surface);
   border:1px solid var(--border2);display:flex;align-items:center;padding:4px;gap:4px;position:relative;
@@ -7540,7 +7597,7 @@ input[type="checkbox"]:focus-visible{
   transition:left .32s var(--ease), width .32s var(--ease);z-index:0;pointer-events:none;
 }
 .tab-btn{
-  flex:1 1 0;height:32px;border:none;border-radius:16px;background:transparent;
+  flex:1 1 auto;min-width:0;padding:0 12px;height:32px;border:none;border-radius:16px;background:transparent;
   color:var(--subtext);font-size:12px;display:flex;align-items:center;justify-content:center;gap:6px;
   transition:background .18s var(--ease),color .18s var(--ease);white-space:nowrap;overflow:hidden;
   position:relative;z-index:1;
@@ -7561,6 +7618,40 @@ input[type="checkbox"]:focus-visible{
 #tabbar .tab-btn:nth-of-type(12) .ic{color:#93c5fd;}
 #tabbar .tab-btn:nth-of-type(13) .ic{color:#a5b4fc;}
 
+/* Responsive tab overflow: tabs that do not fit are hidden by updateTabOverflow() and listed in the "More" dropdown. */
+#tabbar .tab-btn.tab-more{flex:0 0 auto;min-width:96px;max-width:170px;}
+#tabbar .tab-btn.tab-more .tab-more-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+#tabbar .tab-btn.tab-more .ic{color:var(--subtext);}
+#tabbar .tab-btn.tab-more.active .ic{color:var(--text);}
+#tabbar .tab-btn.tab-more .tab-more-chev{display:inline-flex;align-items:center;transition:transform .18s var(--ease);}
+#tabbar .tab-btn.tab-more[aria-expanded="true"] .tab-more-chev{transform:rotate(180deg);}
+#tab-more-menu{
+  display:none;position:fixed;z-index:2000;min-width:190px;max-width:calc(100vw - 16px);overflow-y:auto;
+  background:var(--panel);border:1px solid var(--border2);border-radius:14px;
+  box-shadow:0 12px 32px rgba(0,0,0,.4);padding:6px;
+}
+#tab-more-menu.open{display:block;}
+.tab-more-item{
+  display:flex;align-items:center;gap:10px;padding:8px 12px;border-radius:10px;
+  font-size:12px;color:var(--text);cursor:pointer;white-space:nowrap;
+}
+.tab-more-item:hover{background:var(--surface2);}
+.tab-more-item.active{background:var(--accent-faint);color:var(--accent);font-weight:600;}
+.tab-more-item .ic{width:14px;height:14px;}
+
+/* Narrow windows / vertical monitors / high Windows scale factors: shrink the chrome around the tab bar. */
+@media (max-width:1150px){
+  #status-row{width:auto;flex:0 0 auto;min-width:34px;padding:0 10px;}
+  #status-label{display:none;}
+  #topbar{padding:0 12px;}
+  #right-cluster #abort-btn{padding:0 10px;}
+  #tabbar-wrap{margin:0 8px;max-width:100%;}
+}
+@media (max-width:760px){
+  #brand{display:none;}
+  #left-cluster{gap:6px;}
+}
+
 #right-cluster{flex:0 0 auto;}
 #abort-btn{
   height:32px;padding:0 16px;border-radius:16px;background:transparent;color:var(--red);
@@ -7569,7 +7660,7 @@ input[type="checkbox"]:focus-visible{
 #abort-btn:hover{background:#2d1010;}
 
 /* ── Content area : 100% wide, 85% tall, below top bar ── */
-#content{position:absolute;left:0;top:15%;width:100%;height:85%;}
+#content{position:absolute;left:0;top:var(--topbar-h);width:100%;height:calc(100% - var(--topbar-h));}
 .pane-wrap{
   position:absolute;top:0;height:100%;
   will-change: transform, opacity;
@@ -8172,11 +8263,26 @@ html.mz-chat-docked #kb-toggle-btn{display:none !important;}
 html.mz-chat-docked #mz-model-btn{display:inline-flex;}
 /* Docked (Workbench sidebar) prompt box: the text area takes the full top row and the buttons that normally sit to its left
    (model picker, KB, attach) drop onto a row underneath it, with Send staying at the right end of that row. */
-html.mz-chat-docked #input-box{padding:6px 8px;row-gap:2px;}
+/* Prompt box shapes. Default (conversation page): the full pill with the buttons on the same line as the text. It morphs into the
+   rounded rectangle with the buttons underneath (.multiline, set by autosizeMsgInput) once the text outgrows one line. The New Chat
+   welcome screen and the IDE-docked chat always use the rectangle. */
+#input-box.multiline,
+#chat-pane-wrap.welcome #input-box,
+html.mz-chat-docked #input-box{border-radius:20px;padding:6px 8px;row-gap:2px;}
+#input-box.multiline > #msg-input,
+#chat-pane-wrap.welcome #input-box > #msg-input,
 html.mz-chat-docked #input-box > #msg-input{order:1;flex:1 1 100%;min-width:0;padding-left:8px;padding-right:8px;}
+#input-box.multiline > .icon-btn,
+#input-box.multiline > #mz-model-btn,
+#chat-pane-wrap.welcome #input-box > .icon-btn,
+#chat-pane-wrap.welcome #input-box > #mz-model-btn,
 html.mz-chat-docked #input-box > .icon-btn,
 html.mz-chat-docked #input-box > #mz-model-btn{order:2;}
+#input-box.multiline > #send-btn,
+#chat-pane-wrap.welcome #input-box > #send-btn,
 html.mz-chat-docked #input-box > #send-btn{order:3;margin-left:auto;}
+/* Popups flip below the prompt box (and are height-capped by mzFitPopover) when there is not enough room above, e.g. on the New Chat welcome screen. */
+#kb-popover.flip,#mz-model-pop.flip{bottom:auto;top:calc(100% + 8px);}
 #mz-model-btn span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;}
 #mz-model-btn .ic{width:14px;height:14px;flex:0 0 auto;}
 #mz-model-btn.on{background:var(--accent);color:#fff;}
@@ -8184,6 +8290,31 @@ html.mz-chat-docked #input-box > #send-btn{order:3;margin-left:auto;}
 #mz-model-pop.open{display:block;}
 html.liquid-glass-on #mz-model-pop{background:var(--glass-fill-strong, var(--panel));-webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px);}
 #mz-model-pop .mz-mp-head{display:flex;align-items:center;justify-content:space-between;font-size:12px;font-weight:600;color:var(--text);padding-bottom:8px;border-bottom:1px solid var(--border);margin-bottom:10px;}
+/* Thinking-level slider inside the Model popup */
+.th-head{display:flex;align-items:center;justify-content:space-between;}
+.th-val{font-size:10px;font-weight:700;padding:2px 9px;border-radius:10px;background:var(--accent-faint);color:var(--accent);}
+.th-slider{-webkit-appearance:none;appearance:none;width:100%;height:6px;border-radius:3px;margin:10px 0 0;outline:none;cursor:pointer;
+  background:linear-gradient(to right,var(--accent) var(--fill,0%),var(--surface2) var(--fill,0%));}
+.th-slider::-webkit-slider-thumb{-webkit-appearance:none;width:16px;height:16px;border-radius:50%;background:var(--accent);border:2px solid var(--panel);box-shadow:0 1px 4px rgba(0,0,0,.4);}
+.th-slider::-moz-range-thumb{width:12px;height:12px;border-radius:50%;background:var(--accent);border:2px solid var(--panel);}
+.th-slider::-moz-range-track{background:transparent;}
+.th-ticks{position:relative;height:14px;margin:6px 8px 0;}
+.th-ticks span{position:absolute;transform:translateX(-50%);font-size:9px;color:var(--subtext);cursor:pointer;user-select:none;}
+.th-ticks span.on{color:var(--accent);font-weight:700;}
+#th-box.off{opacity:.45;pointer-events:none;}
+/* Thinking block in the chat (reuses the glass .tg-pill look of the "Ran N tools" pill) */
+.think-row{align-items:flex-start;}
+.think-pill{height:30px;padding:0 11px 0 10px;gap:7px;border-radius:999px;font-size:12px;font-weight:600;}
+.think-pill.static{cursor:default;}
+.think-pill.static:active{transform:none;}
+.think-row.open .tg-chev{transform:rotate(90deg);opacity:.95;}
+.think-detail{display:none;margin:6px 0 2px 6px;padding:8px 12px;max-width:min(640px,100%);
+  border-left:2px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  border-radius:0 8px 8px 0;background:color-mix(in srgb, var(--surface) 70%, transparent);}
+.think-row.open .think-detail{display:block;}
+.think-meta{font-size:9px;font-weight:700;letter-spacing:.03em;text-transform:uppercase;color:var(--subtext);margin-bottom:5px;}
+.think-detail pre{margin:0;font-family:inherit;font-size:12px;line-height:1.55;color:var(--subtext);
+  white-space:pre-wrap;word-break:break-word;max-height:260px;overflow:auto;overscroll-behavior:contain;}
 .mz-ed-err{padding:30px;color:var(--subtext);text-align:center;font-size:13px;line-height:1.8;}
 .tab-btn.has-dirty::after{content:"";position:absolute;top:6px;right:9px;width:6px;height:6px;border-radius:50%;background:var(--accent);}
 
@@ -8195,6 +8326,7 @@ html.liquid-glass-on #mz-model-pop{background:var(--glass-fill-strong, var(--pan
 #input-box{
   width:100%;max-width:760px;background:var(--surface);border:1px solid var(--border2);
   border-radius:26px;display:flex;align-items:flex-end;padding:6px 6px 6px 16px;gap:8px;
+  transition:border-radius .24s ease;
 }
 #msg-input{
   flex:1;background:transparent;border:none;outline:none;color:var(--text);font-size:14px;
@@ -8223,10 +8355,10 @@ html.liquid-glass-on #mz-model-pop{background:var(--glass-fill-strong, var(--pan
    JS only reports the row's own height in --welcome-row-h (see welcomeLayout()). */
 #input-row{position:relative;top:0;}
 #chat-pane-wrap.welcome-anim #input-row{transition:top .65s cubic-bezier(.22,1,.36,1);}
-#chat-pane-wrap.welcome #input-row{top:calc(var(--welcome-row-h, 90px) - 58%);}
+#chat-pane-wrap.welcome #input-row{top:calc(var(--welcome-row-h, 90px) - 62%);}
 #chat-pane-wrap > .pane{container-type:inline-size;}
 #welcome-greet{
-  position:absolute;left:24px;right:24px;top:24%;text-align:center;box-sizing:border-box;padding:0 8px;z-index:1;
+  position:absolute;left:24px;right:24px;top:31%;text-align:center;box-sizing:border-box;padding:0 8px;z-index:1;
   font-family:"Fraunces","Iowan Old Style","Palatino Linotype",Georgia,serif;font-optical-sizing:auto;
   font-size:clamp(32px, 5vw, 72px);   /* fallback */
   font-size:clamp(32px, 5.5cqw, 72px);   /* scales with the chat pane's width where container units exist */
@@ -10734,10 +10866,24 @@ window.addEventListener("wheel", (e)=>{
 }, {passive:false});
 
 // ── Layout engine ------------------------------------------------------
+// Narrow windows (vertical monitors, small windows, high Windows scale factors): side-by-side percentage splits leave
+// every pane too thin to use, so below this width only ONE main pane is shown at a time (the Chat tab returns to chat).
+function _isNarrowLayout(){ return (window.innerWidth || 1600) < 900; }
 function targetGeo(){
   const showTool = state.activeTab !== "Chat";
   const showSide = state.sidebarOpen;
   const showRender = state.renderSurfaceOpen;
+  if (_isNarrowLayout() && !(state.midumDocOpen && state.midumDocFull)){
+    const W = window.innerWidth || 800;
+    const sw = showSide ? Math.min(75, 100 * 260 / W) : 0;   // sidebar keeps a usable ~260px, not 20% of a thin window
+    const rest = 100 - sw;
+    const ng = {tool:[100,0], chat:[0,0], side:[0,sw], render:[100,0], docs:[100,0]};
+    if (state.midumDocOpen)  ng.docs   = [sw, rest];
+    else if (showRender)     ng.render = [sw, rest];
+    else if (showTool)       ng.tool   = [sw, rest];
+    else                     ng.chat   = [sw, rest];
+    return ng;
+  }
   // The Flows tab is a node-graph editor that needs real canvas space to
   // be usable, so it's the one tab given a pane larger than the chat
   // panel -- every other tab keeps the normal (smaller-than-chat) split.
@@ -10791,14 +10937,16 @@ function switchTab(name){
   });
   if (name !== "Chat") showToolPane(name);
   applyLayout();
-  positionTabHighlight();
+  updateTabOverflow();
 }
 
 function positionTabHighlight(){
   const bar = document.getElementById("tabbar");
   const hl  = document.getElementById("tab-highlight");
   if (!bar || !hl) return;
-  const activeBtn = bar.querySelector(".tab-btn.active");
+  // Several buttons can carry .active at once (a tab hidden in the "More" dropdown plus the More button
+  // itself), so pick the one that is actually on screen.
+  const activeBtn = Array.from(bar.querySelectorAll(".tab-btn.active")).find(b => b.offsetWidth > 0);
   if (!activeBtn){
     // Active pane (e.g. Log/Parameters, opened from Settings) has no
     // corresponding tab-btn anymore -- collapse the pill instead of
@@ -11249,8 +11397,116 @@ function buildTabbar(){
     }
     bar.appendChild(b);
   });
-  requestAnimationFrame(positionTabHighlight);
-  window.addEventListener("resize", positionTabHighlight);
+
+  // "More" dropdown tab: shown only when some tabs do not fit (see updateTabOverflow).
+  const more = document.createElement("button");
+  more.id = "tab-more";
+  more.className = "tab-btn tab-more";
+  more.style.display = "none";
+  more.title = "More tabs";
+  more.setAttribute("aria-haspopup", "menu");
+  more.setAttribute("aria-expanded", "false");
+  more.innerHTML = `<span class="tab-more-label">More</span><span class="tab-more-chev">${iconHtml("chevron-down")}</span>`;
+  more.onclick = (e)=>{ e.stopPropagation(); toggleTabMoreMenu(); };
+  bar.appendChild(more);
+
+  let _tabOvRaf = 0;
+  const _scheduleTabOverflow = ()=>{ if (_tabOvRaf) return; _tabOvRaf = requestAnimationFrame(()=>{ _tabOvRaf = 0; updateTabOverflow(); }); };
+  requestAnimationFrame(updateTabOverflow);
+  window.addEventListener("resize", _scheduleTabOverflow);
+  try{ new ResizeObserver(_scheduleTabOverflow).observe(document.getElementById("tabbar-wrap")); }catch(e){}
+  try{ if (document.fonts && document.fonts.ready) document.fonts.ready.then(_scheduleTabOverflow); }catch(e){}
+  // Cross the narrow-window breakpoint (vertical monitor, small window) -> re-run the pane layout.
+  let _lastNarrow = _isNarrowLayout();
+  window.addEventListener("resize", ()=>{ const n = _isNarrowLayout(); if (n !== _lastNarrow){ _lastNarrow = n; applyLayout(); } });
+  document.addEventListener("mousedown", (e)=>{
+    const m = document.getElementById("tab-more-menu");
+    if (m && m.classList.contains("open") && !m.contains(e.target) && !(e.target.closest && e.target.closest("#tab-more"))) closeTabMoreMenu();
+  }, true);
+  document.addEventListener("keydown", (e)=>{ if (e.key === "Escape") closeTabMoreMenu(); });
+  window.addEventListener("blur", closeTabMoreMenu);
+}
+
+// ── Responsive tab overflow ------------------------------------------------
+// Measures every tab's natural width and the room in #tabbar. If all N fit they are all shown; otherwise
+// as many as fit alongside a "More" dropdown tab are shown (N-1 tabs + dropdown) and the rest move into the dropdown.
+let _tabsHidden = [];
+function updateTabOverflow(){
+  const bar  = document.getElementById("tabbar");
+  const more = document.getElementById("tab-more");
+  if (!bar || !more) return;
+  const btns = Array.from(bar.querySelectorAll(".tab-btn[data-name]"));
+  if (!btns.length || bar.clientWidth <= 0) return;
+  const cs   = getComputedStyle(bar);
+  const gap  = parseFloat(cs.columnGap || cs.gap) || 4;
+  const avail = bar.clientWidth - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0);
+  // Natural (content) width of each tab, measured with every tab laid out un-hidden and un-stretched.
+  const widths = btns.map(b=>{
+    const f = b.style.flex, d = b.style.display;
+    b.style.display = ""; b.style.flex = "0 0 auto";
+    const w = Math.ceil(b.getBoundingClientRect().width);
+    b.style.flex = f; b.style.display = d;
+    return w;
+  });
+  const total = widths.reduce((a, w)=>a + w, 0) + gap * (btns.length - 1);
+  let visible = btns.length;
+  if (total > avail){
+    const moreW = 120;   // width reserved for the More button (label shows the active tab's name when it is hidden)
+    let used = moreW, k = 0;
+    for (let i = 0; i < btns.length; i++){
+      const next = used + gap + widths[i];
+      if (next > avail) break;
+      used = next; k++;
+    }
+    visible = k;
+  }
+  _tabsHidden = btns.slice(visible);
+  btns.forEach((b, i)=>{ b.style.display = i < visible ? "" : "none"; });
+  const hasHidden = _tabsHidden.length > 0;
+  more.style.display = hasHidden ? "" : "none";
+  const activeHidden = _tabsHidden.find(b => b.dataset.name === state.activeTab);
+  more.classList.toggle("active", !!activeHidden);
+  more.classList.toggle("has-dirty", _tabsHidden.some(b => b.classList.contains("has-dirty")));
+  const label = more.querySelector(".tab-more-label");
+  if (label) label.textContent = activeHidden ? activeHidden.dataset.name : "More";
+  more.title = hasHidden ? ("More tabs: " + _tabsHidden.map(b => b.dataset.name).join(", ")) : "More tabs";
+  if (!hasHidden) closeTabMoreMenu();
+  else if (document.getElementById("tab-more-menu") && document.getElementById("tab-more-menu").classList.contains("open")) openTabMoreMenu();
+  positionTabHighlight();
+}
+
+function closeTabMoreMenu(){
+  const m = document.getElementById("tab-more-menu");
+  if (m) m.classList.remove("open");
+  const more = document.getElementById("tab-more");
+  if (more) more.setAttribute("aria-expanded", "false");
+}
+function toggleTabMoreMenu(){
+  const m = document.getElementById("tab-more-menu");
+  if (m && m.classList.contains("open")) closeTabMoreMenu(); else openTabMoreMenu();
+}
+function openTabMoreMenu(){
+  const more = document.getElementById("tab-more");
+  if (!more || more.style.display === "none" || !_tabsHidden.length) return;
+  let m = document.getElementById("tab-more-menu");
+  if (!m){ m = document.createElement("div"); m.id = "tab-more-menu"; m.setAttribute("role", "menu"); document.body.appendChild(m); }
+  m.innerHTML = "";
+  _tabsHidden.forEach(b=>{
+    const name = b.dataset.name;
+    const entry = TABS.find(t => t[0] === name);
+    const item = document.createElement("div");
+    item.className = "tab-more-item" + (state.activeTab === name ? " active" : "");
+    item.setAttribute("role", "menuitem");
+    item.innerHTML = `<span>${iconHtml(entry ? entry[1] : "message")}</span><span>${escapeHtml(name)}</span>`;
+    item.onclick = ()=>{ closeTabMoreMenu(); b.click(); };
+    m.appendChild(item);
+  });
+  m.classList.add("open");
+  const r = more.getBoundingClientRect();
+  m.style.maxHeight = Math.max(120, window.innerHeight - r.bottom - 14) + "px";
+  m.style.top = (r.bottom + 6) + "px";
+  m.style.left = Math.max(8, Math.min(r.right - m.offsetWidth, window.innerWidth - m.offsetWidth - 8)) + "px";
+  more.setAttribute("aria-expanded", "true");
 }
 
 // ── Conversation tabs (titlebar) -------------------------------------------
@@ -12034,6 +12290,42 @@ function groupDisplayIntoTurns(display){
 // reply was streamed as several say() chunks is shown here as several
 // stacked "Midum" bubbles instead of one merged bubble (a small cosmetic
 // difference from the live view -- no content is lost).
+// A model's reasoning (see Api._handle_thinking): a pill showing the token count that expands to the
+// reasoning text. Providers that only report a count (e.g. Gemini API) get a static pill with no text.
+function buildThinkingRow(text){
+  let d; try { d = JSON.parse(text); } catch(e){ d = {text: String(text || "")}; }
+  const body = String(d.text || "").trim();
+  const n = (d.tokens != null && !isNaN(Number(d.tokens))) ? Number(d.tokens) : null;
+  const extra = n != null ? ((d.approx ? "~" : "") + n.toLocaleString() + " tokens") : "";
+  const lvl = (d.level && d.level !== "auto") ? (" \u00b7 " + d.level) : "";
+  const meta = ((d.model || "") + lvl).trim();
+  const row = document.createElement("div");
+  row.className = "row think-row";
+  row.innerHTML = `
+    <div class="tg-head">
+      <button type="button" class="tg-pill think-pill${body ? "" : " static"}" aria-expanded="false"${body ? "" : ' tabindex="-1" title="This provider reports the thinking token count but not the reasoning text."'}>
+        <span class="tg-icon">${icon("sparkles")}</span>
+        <span class="tg-label">Thinking</span>
+        <span class="tg-extra">${escapeHtml(extra)}</span>
+        ${body ? `<span class="tg-chev">${icon("chevron-right")}</span>` : ""}
+      </button>
+      ${body ? `<button type="button" class="row-copy-btn" title="Copy thinking">${icon("copy")}</button>` : ""}
+    </div>
+    ${body ? `<div class="think-detail"><div class="think-meta">${escapeHtml(meta || "Reasoning")}</div><pre></pre></div>` : ""}`;
+  if (body){
+    row.querySelector("pre").textContent = body;
+    const pill = row.querySelector(".think-pill");
+    pill.onclick = ()=>{
+      const open = !row.classList.contains("open");
+      row.classList.toggle("open", open);
+      pill.setAttribute("aria-expanded", open ? "true" : "false");
+    };
+    const cp = row.querySelector(".row-copy-btn");
+    if (cp) cp.onclick = (e)=>{ e.stopPropagation(); try { navigator.clipboard.writeText(body); } catch (err) {} };
+  }
+  return row;
+}
+
 function buildStaticRow(tag, text, extra){
   const row = document.createElement("div");
   if (tag === "user"){
@@ -12083,6 +12375,8 @@ function buildStaticRow(tag, text, extra){
       row.classList.toggle("open");
     };
     wireRowCopyBtn(row);
+  } else if (tag === "thinking"){
+    return buildThinkingRow(text);
   } else if (tag === "chatsurface"){
     let rec = null;
     try { rec = JSON.parse(text); } catch(e){}
@@ -12739,6 +13033,12 @@ function appendRow(tag, text, extra){
   } else if (tag === "steps"){
     row.className = "row steps-row";
     row.appendChild(StepsUI.card(text));
+  } else if (tag === "thinking"){
+    // Live reasoning block: it ends any open tool group / reply bubble, so what follows starts fresh below it.
+    closeToolGroup(); _currentMidumRow = null;
+    col.appendChild(buildThinkingRow(text));
+    scrollToBottom();
+    return;
   } else if (tag === "chatsurface"){
     let rec = null;
     try { rec = JSON.parse(text); } catch(e){}
@@ -13287,6 +13587,43 @@ function appendAsk(id, kind, payload){
 }
 
 // ── Sending ------------------------------------------------------------
+function mzFitsOneLine(el, box, slack){
+  // Would the text fit on a single line in the PILL layout (buttons beside it)? Measured from the text width, so the box can switch
+  // shape BEFORE the text wraps (no re-wrapping jump mid-morph) and go back to the pill as soon as the text is short enough.
+  if (el.value.indexOf("\n") >= 0) return false;
+  if (!el.value) return true;
+  const cs = getComputedStyle(el);
+  const ctx = (mzFitsOneLine.cv || (mzFitsOneLine.cv = document.createElement("canvas").getContext("2d")));
+  ctx.font = `${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+  const w = ctx.measureText(el.value).width;
+  const btns = Array.from(box.children).filter(c => c.id !== "attach-tray" && c.id !== "msg-input" && c.offsetParent !== null);
+  const used = btns.reduce((s, c) => s + c.offsetWidth, 0) + 8 * btns.length;
+  const avail = box.clientWidth - 22 - used;          // pill padding: 16 left + 6 right
+  return w <= avail - slack;
+}
+function mzComposerShape(el, lh){
+  // Returns null if the shape is unchanged, else a function that plays the morph (call it once the textarea has been re-sized).
+  const box = document.getElementById("input-box");
+  if (!box) return null;
+  const has = box.classList.contains("multiline");
+  const want = has ? !mzFitsOneLine(el, box, 20) : (!mzFitsOneLine(el, box, 6) || el.scrollHeight > lh + 14 + 3);   // 6px / 20px: hysteresis against flip-flopping
+  if (want === has) return null;
+  const items = Array.from(box.children).filter(c => c.id !== "attach-tray" && c.offsetParent !== null);
+  const before = items.map(c => c.getBoundingClientRect());
+  const h0 = box.getBoundingClientRect().height;
+  box.classList.toggle("multiline", want);
+  return function play(){
+    if (window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const EASE = "cubic-bezier(.22,1,.36,1)", MS = 280;
+    items.forEach((c, i) => {
+      const a = before[i], b = c.getBoundingClientRect(), dx = a.left - b.left, dy = a.top - b.top;
+      if (Math.abs(dx) < 1 && Math.abs(dy) < 1) return;
+      c.animate([{transform: `translate(${dx}px,${dy}px)`}, {transform: "none"}], {duration: MS, easing: EASE});
+    });
+    const h1 = box.getBoundingClientRect().height;
+    if (Math.abs(h1 - h0) >= 1) box.animate([{height: h0 + "px"}, {height: h1 + "px"}], {duration: MS, easing: EASE});
+  };
+}
 function autosizeMsgInput(){
   const el = document.getElementById("msg-input");
   if (!el) return;
@@ -13295,10 +13632,13 @@ function autosizeMsgInput(){
   // fits when the chat text size slider changes the line height.
   const cs = getComputedStyle(el);
   const lh = parseFloat(cs.lineHeight) || (parseFloat(cs.fontSize) * 1.45);
+  const play = mzComposerShape(el, lh);
+  if (play) el.style.height = "auto";   // layout changed: re-measure at the new width
   const maxHeight = Math.round(lh * 10 + 14);
   const newHeight = Math.min(el.scrollHeight, maxHeight);
   el.style.height = newHeight + "px";
   el.style.overflowY = el.scrollHeight > maxHeight ? "auto" : "hidden";
+  if (play) play();
 }
 
 // ── File attachments (prompt box) ────────────────────────────────────────────────────────
@@ -13745,12 +14085,33 @@ function applyKbState(kbState){
 // id and a stale copy would shadow the live one. The Source tab is the old KB Only content,
 // which stays in the DOM permanently (its logic below keys off those ids).
 function kbpIsOpen(){ const p = document.getElementById("kb-popover"); return !!(p && p.classList.contains("open")); }
+// Size a prompt-box popup to the room inside the chat pane, flipping it below the box when the space above is too small,
+// so it can never run up under the top tab bar.
+function mzFitPopover(pop){
+  if (!pop || !pop.classList.contains("open")) return;
+  const pane = document.getElementById("chat-pane-wrap") || document.body;
+  const anchor = pop.offsetParent || pop.parentElement;
+  if (!anchor) return;
+  pop.classList.remove("flip"); pop.style.maxHeight = "none";
+  const need = pop.scrollHeight + 2;
+  const pr = pane.getBoundingClientRect(), ar = anchor.getBoundingClientRect();
+  const top = Math.max(pr.top, 0), bottom = Math.min(pr.bottom, window.innerHeight);
+  const above = ar.top - top - 16, below = bottom - ar.bottom - 16;
+  const flip = need > above && below > above;
+  pop.classList.toggle("flip", flip);
+  pop.style.maxHeight = Math.max(160, Math.floor(flip ? below : above)) + "px";
+}
+window.addEventListener("resize", ()=>{
+  mzFitPopover(document.getElementById("kb-popover"));
+  mzFitPopover(document.getElementById("mz-model-pop"));
+});
 function kbpSetTab(tab){
   state.kbpTab = (tab === "source") ? "source" : "models";
   document.querySelectorAll("#kbp-tabs button").forEach(b=>b.classList.toggle("active", b.dataset.kbp === state.kbpTab));
   document.getElementById("kbp-pane-models").style.display = state.kbpTab === "models" ? "" : "none";
   document.getElementById("kbp-pane-source").style.display = state.kbpTab === "source" ? "" : "none";
   if (state.kbpTab === "source") renderKbSourcesList();
+  mzFitPopover(document.getElementById("kb-popover"));
 }
 function kbpSetModelKind(kind){
   state.kbpKind = (kind === "voice") ? "voice" : "normal";
@@ -13769,6 +14130,7 @@ function kbpMountModels(){
   buildVoicePane(v);
   kbpSetModelKind(state.kbpKind || "normal");
   if (state.kbpKind !== "voice") v.style.display = "none"; else n.style.display = "none";
+  mzFitPopover(document.getElementById("kb-popover"));
 }
 function kbpUnmountModels(){
   const n = document.getElementById("kbp-normal"), v = document.getElementById("kbp-voice");
@@ -13889,7 +14251,7 @@ function initKbOnlyControls(){
 // log, which is re-rendered when you switch to it, so nothing is lost by dropping the live event here.
 const MZ_TAB_SCOPED_KINDS = new Set(["reply","say","system_line","error_line","tool_line","tool_call","tool_start","turn_ready",
   "ask","status","done","steps_summary","chat_surface_show","chat_surface_replace","chat_surface_update","chat_surface_close",
-  "render_surface_open","render_surface_update","render_surface_close","gemini_retry","gemini_retry_end"]);
+  "render_surface_open","render_surface_update","render_surface_close","gemini_retry","gemini_retry_end","thinking"]);
 let _mzStripTimer = 0;
 function mzTabStripRefreshSoon(){
   if (_mzStripTimer) return;
@@ -13932,6 +14294,7 @@ window.__midumEvent = function(evt){
   else if (kind === "agent_tool_call"){ appendAgentToolRow(payload.agent, payload.name, payload.args, payload.result); }
   else if (kind === "gemini_retry"){ gemRetryShow(payload); }
   else if (kind === "gemini_retry_end"){ gemRetryClear(); }
+  else if (kind === "thinking"){ appendRow("thinking", JSON.stringify(payload)); }
   else if (kind === "log"){ appendLog(payload.text); }
   else if (kind === "turn_ready"){
     // Safety-net (re)attach -- covers turns whose only content came in a
@@ -15856,6 +16219,7 @@ function mzAsk(ep, type, extra, timeoutMs){
 function mzSyncDirty(){
   const b = document.querySelector('.tab-btn[data-name="Editor"]');
   if (b) b.classList.toggle("has-dirty", (mzActive().dirty || 0) > 0);
+  if (typeof updateTabOverflow === "function") updateTabOverflow();   // mirror the dirty dot onto the More tab if Editor is in the dropdown
 }
 // ── Midum chat in the IDE's secondary (right) sidebar ───────────────────────────────────────────────
 // The Workbench registers a "Midum" view in its right sidebar and reports that view's rectangle (aux_rect). While the IDE is open the
@@ -16066,6 +16430,7 @@ function mzIcModelOpen(){
   pop.querySelector("#mz-mp-close").onclick = mzIcModelClose;
   buildModelPane(pop.querySelector("#mz-mp-body"));
   pop.classList.add("open"); MZIC.modelBtn.classList.add("on");
+  mzFitPopover(pop);
 }
 function mzIcPlace(r){
   const dock = MZIC.dock; if (!dock) return;
@@ -16822,11 +17187,29 @@ function buildModelPane(box){
     <button class="btn" id="model-apply" style="margin-top:10px;background:var(--accent);color:#fff;">Apply</button>
     <div id="model-active" style="font-size:10px;color:var(--subtext);margin-top:8px;"></div>
     <div class="divider"></div>
+    <div id="th-box">
+      <div class="th-head"><div class="field-label">THINKING</div><span class="th-val" id="th-val">Auto</span></div>
+      <input type="range" class="th-slider" id="th-slider" min="0" max="4" step="1" value="0" aria-label="Thinking level"/>
+      <div class="th-ticks" id="th-ticks"></div>
+      <div class="kb-only-hint" id="th-hint" style="margin-top:6px;"></div>
+      <div class="kb-only-row" style="margin:6px 0 0;padding:0;border-bottom:0;">
+        <input type="checkbox" id="th-show" checked/>
+        <label for="th-show">Show thinking in chat</label>
+      </div>
+    </div>
+    <div class="divider"></div>
     <div class="field-label">CONTEXT WINDOW (TOKENS)</div>
     <div style="display:flex;gap:8px;align-items:center;margin-top:4px;">
       <input type="number" id="ctx-tokens-input" min="1000" step="1000" value="32000"
         style="height:32px;flex:1;border-radius:16px;border:1px solid var(--border2);background:var(--surface);color:var(--text);padding:0 10px;"/>
       <button class="btn" id="ctx-tokens-save" style="background:var(--accent);color:#fff;">Save</button>
+    </div>
+    <div class="divider"></div>
+    <div id="ak-box">
+      <div class="th-head"><div class="field-label">ASK BEFORE ACTING</div><span class="th-val" id="ak-val">Auto</span></div>
+      <input type="range" class="th-slider" id="ak-slider" min="0" max="4" step="1" value="0" aria-label="Ask level"/>
+      <div class="th-ticks" id="ak-ticks"></div>
+      <div class="kb-only-hint" id="ak-hint" style="margin-top:6px;"></div>
     </div>
     <div class="divider"></div>
     <div class="field-label">TOOL DISCOVERY</div>
@@ -16890,6 +17273,7 @@ function buildModelPane(box){
     }
   }
   async function tdRefresh(){
+    thRefresh();   // keep the Thinking slider bound to the same provider+model
     const seq = ++tdSeq;
     let r = null;
     try { r = await api("get_tool_discovery", ...tdFields()); } catch(e){}
@@ -16910,6 +17294,88 @@ function buildModelPane(box){
   const tdModelInput = document.getElementById("model-input");
   tdModelInput.addEventListener("change", tdRefresh);
   tdModelInput.addEventListener("blur", tdRefresh);
+
+  // ── Ask-before-acting slider (global, saved on release): how often Midum asks instead of assuming ──
+  const AK  = ["auto","rarely","balanced","careful","always"];
+  const AKN = ["Auto","Rarely","Balanced","Careful","Always"];
+  const AKH = ["Midum uses its own judgement about when to ask (the default).",
+               "Asks only when truly blocked, or before something destructive.",
+               "Asks for missing essentials (where, what name, which approach) and before risky actions; assumes trivial details.",
+               "Asks about every consequential choice up front, and before anything that changes your system.",
+               "Assumes nothing: asks for details, shows a plan, and wants your approval before each change."];
+  const akS = document.getElementById("ak-slider");
+  const akTicks = document.getElementById("ak-ticks");
+  AKN.forEach((n,i)=>{
+    const s = document.createElement("span"); s.textContent = n; s.style.left = (i*25) + "%";
+    s.onclick = ()=>{ akS.value = i; akS.dispatchEvent(new Event("change")); };
+    akTicks.appendChild(s);
+  });
+  function akRender(level){
+    const i = Math.max(0, AK.indexOf(level));
+    akS.value = i;
+    akS.style.setProperty("--fill", (i*25) + "%");
+    document.getElementById("ak-val").textContent = AKN[i];
+    document.getElementById("ak-hint").textContent = AKH[i];
+  }
+  let akSeq = 0;
+  async function akRefresh(){
+    const seq = ++akSeq; let r = null;
+    try { r = await api("get_ask_level"); } catch(e){}
+    if (seq === akSeq && r) akRender(r.level);
+  }
+  akS.oninput = ()=>akRender(AK[+akS.value]);
+  akS.onchange = async ()=>{
+    const seq = ++akSeq;
+    try {
+      const r = await api("set_ask_level", AK[+akS.value]);
+      if (seq === akSeq && r) akRender(r.level);
+    } catch(e){ akRefresh(); }
+  };
+  akRefresh();
+
+  // ── Thinking level slider (persistent, per provider+model; saved on release) ──────────────────────
+  const TH  = ["auto","off","low","medium","high"];
+  const THN = ["Auto","Off","Low","Medium","High"];
+  const THH = ["The model uses its own default thinking.",
+               "Asks the model not to think (some models can't turn it off).",
+               "Quick answers with minimal reasoning.",
+               "Balanced reasoning.",
+               "Deepest reasoning; slower and uses more tokens."];
+  const thS = document.getElementById("th-slider"), thBox = document.getElementById("th-box");
+  const thTicks = document.getElementById("th-ticks");
+  THN.forEach((n,i)=>{
+    const s = document.createElement("span"); s.textContent = n; s.style.left = (i*25) + "%";
+    s.onclick = ()=>{ thS.value = i; thS.dispatchEvent(new Event("change")); };
+    thTicks.appendChild(s);
+  });
+  function thRender(level, applies, show){
+    const i = Math.max(0, TH.indexOf(level));
+    thS.value = i;
+    thS.style.setProperty("--fill", (i*25) + "%");
+    document.getElementById("th-val").textContent = THN[i];
+    thTicks.querySelectorAll("span").forEach((s,j)=>s.classList.toggle("on", j === i));
+    thBox.classList.toggle("off", !applies);
+    if (show !== undefined) document.getElementById("th-show").checked = !!show;
+    document.getElementById("th-hint").textContent = applies ? THH[i]
+      : "Not available: web chat providers don't expose a thinking control.";
+  }
+  let thSeq = 0;
+  async function thRefresh(){
+    const seq = ++thSeq; let r = null;
+    try { r = await api("get_thinking_level", ...tdFields()); } catch(e){}
+    if (seq === thSeq && r) thRender(r.level, r.applies, r.show);
+  }
+  thS.oninput = ()=>thRender(TH[+thS.value], true);
+  document.getElementById("th-show").onchange = async (e)=>{
+    try { await api("set_thinking_show", e.target.checked); } catch(err){ e.target.checked = !e.target.checked; }
+  };
+  thS.onchange = async ()=>{
+    const seq = ++thSeq;
+    try {
+      const r = await api("set_thinking_level", TH[+thS.value], ...tdFields());
+      if (seq === thSeq && r) thRender(r.level, r.applies, r.show);
+    } catch(e){ thRefresh(); }
+  };
 
   const ctxInput  = document.getElementById("ctx-tokens-input");
   const ctxStatus = document.getElementById("ctx-tokens-status") || {};   // status line removed from the UI; writes below are harmless no-ops
@@ -19922,7 +20388,7 @@ def main():
         js_api=api,
         width=1600,
         height=950,
-        min_size=(1200, 750),
+        min_size=(640, 480),   # was (1200, 750): larger than the usable area of a 1080p screen at 150% scale and of most portrait monitors
         background_color="#05070c",
         frameless=True,
         # Windows gets real OS drag/resize/Snap back via the WM_NCHITTEST
@@ -19934,6 +20400,14 @@ def main():
     )
     api.window = window
     window.events.closing += api._on_closing
+    # Fit the startup size to the monitor the window opened on (logical px, i.e. already DPI/Windows-scale aware).
+    _fit_state = {"done": False}
+    def _fit_once():
+        if _fit_state["done"]:
+            return
+        _fit_state["done"] = True
+        _fit_window_to_screen(window)
+    window.events.loaded += _fit_once
     if sys.platform == "win32":
         # Installed once the page has actually loaded, so the hwnd/title
         # this looks up (via _find_own_hwnd) is guaranteed to exist.
@@ -19958,6 +20432,31 @@ def main():
     except OSError:
         pass
     webview.start(gui="qt", debug=False, private_mode=False, storage_path=_wv_storage)
+
+
+def _fit_window_to_screen(window):
+    """Resize + centre the startup window so it fits the screen it opened on.
+
+    The fixed 1600x950 default is bigger than the usable area of a 1080p display at 125-150% Windows scale
+    (about 1536x864 / 1280x720 logical px) and of most portrait monitors. The page itself reports
+    screen.availWidth/availHeight in CSS (logical) px -- the same unit create_window/resize use -- so it already
+    accounts for the Windows scale factor, the taskbar, and the monitor's orientation."""
+    try:
+        info = window.evaluate_js("[screen.availWidth, screen.availHeight, screen.availLeft || 0, screen.availTop || 0]")
+        if not info:
+            return
+        aw, ah, al, at = [int(v) for v in info]
+        if aw < 320 or ah < 320:
+            return
+        w = max(640, min(1600, int(aw * 0.92)))
+        if ah > aw:   # portrait / vertical monitor: use more of the height, the width is the scarce axis
+            h = max(480, min(1500, int(ah * 0.85)))
+        else:
+            h = max(480, min(950, int(ah * 0.92)))
+        window.resize(w, h)
+        window.move(al + max(0, (aw - w) // 2), at + max(0, (ah - h) // 2))
+    except Exception:
+        traceback.print_exc()
 
 
 if __name__ == "__main__":

@@ -246,7 +246,7 @@ GEMINI_LIVE_SCREEN_JPEG_QUALITY = 70    # JPEG quality (1-100)
 # ── Live Notes (live_notes.py) ──────────────────────────────────────────────────
 # Endless note-taking by a dedicated Gemini Live session that watches the screen and/or listens to the
 # computer's audio and writes into a new unsaved MidumDoc. Runs until stopped or until API quota is gone
-# (it rotates through GEMINI_API_KEY, _2.._5 from the secrets file when a key hits its quota).
+# (it rotates through GEMINI_API_KEY, _2, _3, ... from the secrets file when a key hits its quota).
 LIVENOTES_MODEL                 = ""      # "" = same as GEMINI_LIVE_MODEL
 LIVENOTES_RESPONSE_MODALITY     = "AUDIO" # "TEXT" is cheaper if your Live model allows it (auto-falls back to AUDIO)
 LIVENOTES_TICK_SECONDS          = 30      # how often the model is asked for notes while content is changing
@@ -574,10 +574,12 @@ SECRETS_TEMPLATE = {
     # Used by MODEL_PROVIDER="gemini_api" and by consult_gemini's Gemini
     # API reasoning helper (providers/gemini_reasoning.py).
     "GEMINI_API_KEY": "",
-    # Optional fallback keys -- tried in order (KEY, then _2, _3, _4, _5) whenever
-    # the current key comes back quota-exhausted (HTTP 429 / RESOURCE_EXHAUSTED).
-    # Handy for stacking multiple free-tier AI Studio keys. All blank/absent
-    # ones are simply skipped -- only GEMINI_API_KEY is required.
+    # Optional extra keys -- GEMINI_API_KEY_2, _3, _4, ... with NO upper limit (add as many as
+    # you like, in the app under Settings > Models > API keys, or by hand in this file).
+    # Whenever the current key is quota/TPM-exhausted (HTTP 429 / RESOURCE_EXHAUSTED) the runtime
+    # moves to another key that still has headroom, and returns to a key once its limit resets.
+    # Handy for stacking multiple free-tier AI Studio keys. Blank/absent ones are simply
+    # skipped -- only one key is required.
     "GEMINI_API_KEY_2": "",
     "GEMINI_API_KEY_3": "",
     "GEMINI_API_KEY_4": "",
@@ -659,11 +661,9 @@ def ensure_secrets_file() -> bool:
 # are preserved untouched on every save.
 #   (group, secrets-file key, label, where to get it)
 SECRET_KEY_FIELDS = [
+    # GEMINI_API_KEY_2, _3, _4, ... are NOT listed here: there is no fixed count, so
+    # get_secret_status() generates a row for every saved one plus one empty row for the next slot.
     ("Gemini API", "GEMINI_API_KEY",   "Gemini API key",           "https://aistudio.google.com/app/apikey"),
-    ("Gemini API", "GEMINI_API_KEY_2", "Gemini fallback key 2",    ""),
-    ("Gemini API", "GEMINI_API_KEY_3", "Gemini fallback key 3",    ""),
-    ("Gemini API", "GEMINI_API_KEY_4", "Gemini fallback key 4",    ""),
-    ("Gemini API", "GEMINI_API_KEY_5", "Gemini fallback key 5",    ""),
     ("Providers",  "OPENROUTER_API_KEY", "OpenRouter API key",      "https://openrouter.ai/keys"),
     ("Providers",  "GROQ_API_KEY",       "Groq API key",            "https://console.groq.com/keys"),
     ("Providers",  "OLLAMA_API_KEY",     "Ollama Cloud API key",    "https://ollama.com/settings/keys"),
@@ -677,6 +677,47 @@ SECRET_KEY_FIELDS = [
     ("Discord",    "DISCORD_DEFAULT_VOICE_CHANNEL_ID", "Default voice channel ID", ""),
 ]
 _SECRET_KEY_NAMES = {k for _g, k, _l, _u in SECRET_KEY_FIELDS}
+
+import re as _re
+# GEMINI_API_KEY (slot 1), GEMINI_API_KEY_2, GEMINI_API_KEY_3, ... -- any number of slots.
+_GEMINI_KEY_FIELD_RE = _re.compile(r"^GEMINI_API_KEY(?:_([1-9][0-9]*))?$")
+
+
+def gemini_key_slot(name):
+    """Slot number of a Gemini key field: GEMINI_API_KEY -> 1, GEMINI_API_KEY_7 -> 7.
+    None when `name` is not a Gemini key field (GEMINI_API_KEY_0/_1/_07 are not valid slots)."""
+    m = _GEMINI_KEY_FIELD_RE.match(name or "") if isinstance(name, str) else None
+    if not m:
+        return None
+    if m.group(1) is None:
+        return 1
+    n = int(m.group(1))
+    return n if n >= 2 else None
+
+
+def is_secret_key_name(name) -> bool:
+    """True for every key the in-app editor may read/write: the fixed list plus any Gemini slot."""
+    return name in _SECRET_KEY_NAMES or gemini_key_slot(name) is not None
+
+
+def collect_gemini_api_keys(secrets) -> list:
+    """Every non-blank Gemini API key in a secrets dict, ordered by slot (GEMINI_API_KEY first,
+    then _2, _3, ... in numeric order, so _10 comes after _9). Duplicates are dropped.
+    No upper limit on how many there can be."""
+    slots = []
+    for name, v in (secrets or {}).items():
+        slot = gemini_key_slot(name)
+        if slot is None or not isinstance(v, str):
+            continue
+        v = v.strip()
+        if v:
+            slots.append((slot, v))
+    slots.sort(key=lambda t: t[0])
+    keys = []
+    for _slot, v in slots:
+        if v not in keys:
+            keys.append(v)
+    return keys
 
 import threading as _threading
 import copy as _copy
@@ -704,14 +745,27 @@ def get_secret_status() -> dict:
                 error = "Secrets file's top level is not a JSON object."
         except Exception as e:
             error = f"Secrets file is not valid JSON ({e})."
-    fields = []
-    for group, key, label, url in SECRET_KEY_FIELDS:
+    def _field(group, key, label, url):
         raw = data.get(key, "")
         raw = raw.strip() if isinstance(raw, str) else ""
-        fields.append({
+        return {
             "group": group, "key": key, "label": label, "url": url,
             "has_value": bool(raw), "masked": _mask_secret(raw) if raw else "",
-        })
+        }
+
+    fields = []
+    for group, key, label, url in SECRET_KEY_FIELDS:
+        fields.append(_field(group, key, label, url))
+        if key == "GEMINI_API_KEY":
+            # Any number of extra Gemini keys: a row for every saved GEMINI_API_KEY_<n>, then one
+            # empty row for the next free slot, so there is always somewhere to paste another.
+            used = sorted({s for name, v in data.items()
+                           for s in [gemini_key_slot(name)]
+                           if s and s >= 2 and isinstance(v, str) and v.strip()})
+            for s in used:
+                fields.append(_field(group, f"GEMINI_API_KEY_{s}", f"Gemini fallback key {s}", ""))
+            nxt = (used[-1] if used else 1) + 1
+            fields.append(_field(group, f"GEMINI_API_KEY_{nxt}", f"Add another Gemini key (#{nxt})", ""))
     return {"ok": error is None, "error": error, "path": path, "fields": fields}
 
 
@@ -719,7 +773,7 @@ def get_secret_value(key: str) -> str:
     """Raw saved value of one editable key ("" if unset/unreadable).
     Backend-only: used by the Settings 'Test' buttons. Never send the result
     to the GUI -- the page only ever receives masked previews."""
-    if key not in _SECRET_KEY_NAMES:
+    if not is_secret_key_name(key):
         return ""
     try:
         with _secrets_io_lock:
@@ -741,7 +795,7 @@ def save_secret_values(updates: dict) -> dict:
         return {"ok": False, "error": "Nothing to save."}
     clean = {}
     for k, v in updates.items():
-        if k not in _SECRET_KEY_NAMES:
+        if not is_secret_key_name(k):
             return {"ok": False, "error": f"Unknown key: {k}"}
         if v is None:
             continue
@@ -767,6 +821,11 @@ def save_secret_values(updates: dict) -> dict:
             else:
                 data = _copy.deepcopy(SECRETS_TEMPLATE)
             data.update(clean)
+            # A cleared extra Gemini slot (_2, _3, ...) is removed outright instead of being left
+            # behind as a blank entry, so the file doesn't accumulate empty slots.
+            for _k, _v in clean.items():
+                if _v == "" and (gemini_key_slot(_k) or 0) >= 2:
+                    data.pop(_k, None)
             os.makedirs(os.path.dirname(path), exist_ok=True)
             tmp = path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:

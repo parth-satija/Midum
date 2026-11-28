@@ -129,6 +129,11 @@ def _groq_chat(messages: list, model: str = None, tools_schema: list = None,
     }
     if tools_schema:
         payload["tools"] = tools_schema
+    try:
+        import thinking_level
+        thinking_level.apply_groq(payload, model)         # Model popup -> Thinking slider
+    except Exception:
+        pass
 
     headers = {
         "Authorization": f"Bearer {_GROQ_API_KEY}",
@@ -183,6 +188,12 @@ def _groq_chat(messages: list, model: str = None, tools_schema: list = None,
     msg     = choice.get("message", {}) or {}
     content = msg.get("content") or ""
     raw_tool_calls = msg.get("tool_calls") or []
+    try:
+        import thinking_level
+        thinking_level.report("groq", model, thinking_level.reasoning_text_from_message(msg),
+                              thinking_level.reasoning_tokens_from_usage(data.get("usage")))
+    except Exception:
+        pass
 
     normalised_calls = []
     for tc in raw_tool_calls:

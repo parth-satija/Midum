@@ -77,6 +77,11 @@ def _openrouter_chat(messages: list, model: str = None, tools_schema: list = Non
     }
     if tools_schema:
         payload["tools"] = tools_schema
+    try:
+        import thinking_level
+        thinking_level.apply_openrouter(payload, model)   # Model popup -> Thinking slider
+    except Exception:
+        pass
 
     headers = {
         "Authorization": f"Bearer {_OPENROUTER_API_KEY}",
@@ -140,6 +145,12 @@ def _openrouter_chat(messages: list, model: str = None, tools_schema: list = Non
     msg     = choice.get("message", {}) or {}
     content = msg.get("content") or ""
     raw_tool_calls = msg.get("tool_calls") or []
+    try:
+        import thinking_level
+        thinking_level.report("openrouter", model, thinking_level.reasoning_text_from_message(msg),
+                              thinking_level.reasoning_tokens_from_usage(data.get("usage")))
+    except Exception:
+        pass
 
     # Normalise tool_calls to the same shape Ollama's client produces:
     # [{"function": {"name": str, "arguments": dict}}]

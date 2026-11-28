@@ -17,7 +17,7 @@
 # quota is exhausted on every configured key. Along the way it
 #   * compresses the Live context window (sliding window) so a session can run for hours,
 #   * resumes after the server's periodic disconnects with a session-resumption handle,
-#   * rotates through GEMINI_API_KEY, _2.._5 from the secrets file when one hits its quota,
+#   * rotates through GEMINI_API_KEY, _2, _3, ... from the secrets file when one hits its quota,
 #   * saves quota: unchanged screens and silent audio are not sent, and no turn is started when nothing is new.
 #
 # "Unsaved": the doc is created exactly like the MidumDocs tab's New button (md_saved stays False, so the
@@ -121,19 +121,14 @@ def _hms(sec):
 
 
 def _load_keys():
-    """GEMINI_API_KEY and its _2.._5 fallbacks from the secrets file (blank / duplicate ones skipped)."""
+    """GEMINI_API_KEY plus every GEMINI_API_KEY_<n> fallback from the secrets file, in slot order
+    (blank / duplicate ones skipped, no upper limit on how many)."""
     try:
         with open(os.path.abspath(config.SECRETS_FILE), "r", encoding="utf-8") as f:
             sec = json.load(f)
     except Exception:
         return []
-    keys = []
-    for name in ("GEMINI_API_KEY", "GEMINI_API_KEY_2", "GEMINI_API_KEY_3", "GEMINI_API_KEY_4", "GEMINI_API_KEY_5"):
-        v = sec.get(name, "")
-        v = v.strip() if isinstance(v, str) else ""
-        if v and v not in keys:
-            keys.append(v)
-    return keys
+    return config.collect_gemini_api_keys(sec)
 
 
 def _classify(e):
