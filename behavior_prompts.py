@@ -116,6 +116,9 @@ that ends the turn. A plain-text reply with no tool call is for: the final resul
 need the user to answer, a short explanation of a decision or a problem, or ordinary conversation.
 A sentence or two of reasoning before a consequential step is welcome; announcing a plan and then
 stopping is not.
+Reading is preparation, not the deliverable. When the request is to create, change, fix, install or run
+something, do not end by summarising what you read or what you could do: make the change, check it, and
+report the outcome.
 """
 
 # ---------------------------------------------------------------------------

@@ -1298,9 +1298,12 @@ def process_chat_turn(conversation_history, user_request: str = "", gemini_plan:
         except Exception as _sp_block_err:
             print(f"⚠️ [step checklist block failed: {_sp_block_err}]")
         try:
-            # "Ask before acting" slider. Primary, user-facing loop only: sub-agents and delegated
-            # runs have nobody to answer a dialog.
-            if say_hook is None and force_provider is None:
+            # "Ask before acting" slider. Primary, user-facing loop only: sub-agents have nobody to
+            # answer a dialog. Sub-agents are the ONLY callers that pass a say_hook (multi_agent.py),
+            # so that is the discriminator. Do NOT also require force_provider is None: the GUI always
+            # passes force_provider=<selected provider> for the real chat loop, which used to make this
+            # block silently never inject and the slider do nothing.
+            if say_hook is None:
                 _ak_block = _ask_level.prompt_block()
                 if _ak_block:
                     trimmed = _artifacts.inject_into_system(trimmed, _ak_block)

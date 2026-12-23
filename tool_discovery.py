@@ -49,6 +49,9 @@ TOOL_DISCOVERY_FILE = os.path.join(STORAGE_DIR, "tool_discovery.json")
 # not user-curatable and never appear in the default-tool list.
 META_TOOL_NAMES = ("list_more_tools", "load_tool_by_index")
 
+# Tools the "Ask before acting" slider relies on (see ask_level.py).
+ASK_TOOL_NAMES = ("ask_user_choice", "ask_user_text", "ask_user_file_path", "ask_user_approval")
+
 # Recommended starting set -- "a few default tools" the user can then curate
 # from the Permissions tab. Names that don't exist on this build / platform are
 # silently skipped when the schema is built.
@@ -188,6 +191,18 @@ def get_default_tools() -> list:
         if isinstance(n, str) and n and n not in seen and n not in META_TOOL_NAMES:
             seen.add(n)
             out.append(n)
+    # The "Ask before acting" slider tells the model to use the ask_user_* tools. With discovery on they
+    # are not in the model's context unless listed here, so force them in whenever the slider is not Auto
+    # (the user's curated list is otherwise left alone).
+    try:
+        import ask_level as _ask_level
+        if _ask_level.get_level() != "auto":
+            for n in ASK_TOOL_NAMES:
+                if n not in seen:
+                    seen.add(n)
+                    out.append(n)
+    except Exception:
+        pass
     return out
 
 
